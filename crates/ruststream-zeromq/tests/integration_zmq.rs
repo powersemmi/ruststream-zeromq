@@ -518,13 +518,13 @@ async fn competing_consumers_split_one_stream_and_never_duplicate_it() {
         }
     }
 
-    let published = seen.len();
+    let taken = seen.len();
     seen.sort_unstable_by_key(|id| id.parse::<usize>().expect("a job id"));
-    let expected: Vec<String> = (0..published).map(|id| id.to_string()).collect();
+    let expected: Vec<String> = (0..taken).map(|id| id.to_string()).collect();
     assert_eq!(seen, expected, "every job must arrive exactly once");
     assert!(
         sides.iter().all(|&taken| taken > 0),
-        "the stream must be split rather than handed to one consumer: {sides:?} of {published}",
+        "the stream must be split rather than handed to one consumer: {sides:?} of {taken}",
     );
 
     producer.shutdown().await.expect("the producer shuts down");
