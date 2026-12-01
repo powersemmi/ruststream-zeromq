@@ -909,9 +909,8 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
 
     /// # Cancel safety
     ///
-    /// Not cancel-safe. Dropping the future can leave the reply half-handed to the ROUTER, and the
-    /// requester then waits out its timeout. Answer from a task of its own rather than inside a
-    /// `select!` arm.
+    /// Cancel-safe. The ROUTER takes an answer whole or not at all, so a publish dropped while it
+    /// waits sends nothing, and the requester waits out its timeout.
     async fn publish<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
@@ -985,9 +984,9 @@ impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
 
     /// # Cancel safety
     ///
-    /// Not cancel-safe. Dropping the future closes the DEALER this request was issued on, so an
-    /// answer already in flight is lost, and the request itself may have reached the responder
-    /// already. Give up through `timeout` rather than by cancelling.
+    /// Cancel-safe in that nothing outlives it: dropping the future closes the DEALER this request
+    /// was issued on. The request may have reached the responder already, and an answer then
+    /// reaches no one, so bound a request with `timeout` rather than by cancelling.
     async fn request(
         &self,
         msg: OutgoingMessage<'_, BytesMut>,

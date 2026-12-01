@@ -239,8 +239,8 @@ impl<Role, Env: Envelope> ZmqFanout<Role, Env> {
     /// process's memory.
     ///
     /// On PUB/SUB the sender that is held back is the PUB socket, and it waits for its slowest
-    /// matching subscriber: the `zeromq` implementation writes a message to each matching peer in
-    /// turn.
+    /// matching subscriber: the socket queues a message for each matching peer, and a send waits
+    /// while one of those queues is full.
     ///
     /// # Examples
     ///
@@ -522,10 +522,9 @@ impl<Env: Envelope> Subscribe for ConnectedZmqFanout<Connect, Env> {
 pub struct ZmqFanoutPublisher<Env = Frames> {
     cell: Arc<OnceCell<SharedLifecycle>>,
     envelope: Env,
-    // The socket guard is the `futures` mutex rather than tokio's: the socket needs `&mut` per send,
-    // so something must serialise, and this one's uncontended lock and unlock are a pair of atomics
-    // where tokio's semaphore also takes its waiter list. It costs 1.8 of the 9 points a publish
-    // spends over a raw socket loop (#28).
+    // The slot guard is the `futures` mutex rather than tokio's: it orders a publish against an
+    // attach and against a subscription that takes the endpoint back, and this one's uncontended
+    // lock and unlock are a pair of atomics where tokio's semaphore also takes its waiter list.
     socket: Arc<Mutex<Option<Sender<Outlet>>>>,
     /// The frame tables of the messages this publisher sends, reused once the client has
     /// written them.
@@ -582,11 +581,10 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
 
     /// # Cancel safety
     ///
-    /// Not cancel-safe. Dropping the future can leave the message half-handed to the socket: the
-    /// attach and the send share one guard, and a send that has begun is not undone. Publish from
-    /// a task of its own rather than inside a `select!` arm.
-    // The socket guard intentionally spans the lazy attach and the send: the socket takes
-    // &mut for every operation.
+    /// Cancel-safe. The socket takes a message whole or not at all, so a publish dropped while it
+    /// waits for a slow subscriber sends nothing and leaves the publisher as it was.
+    // The slot guard intentionally spans the lazy attach and the send, so a subscription that
+    // takes the endpoint back waits for the send in flight.
     #[allow(clippy::significant_drop_tightening)]
     async fn publish<'msg>(
         &self,

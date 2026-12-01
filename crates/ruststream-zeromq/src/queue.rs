@@ -815,12 +815,10 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
 
     /// # Cancel safety
     ///
-    /// Cancel-safe. A publish dropped before the socket takes its message sends nothing. One
-    /// dropped mid-send, while the peer applies back-pressure, leaves its message with the
-    /// publisher: the next publish through it or a clone completes that send before its own, and
-    /// a failure of it is logged against its name.
-    // The socket guard intentionally spans the lazy attach and the send: the socket takes
-    // &mut for every operation.
+    /// Cancel-safe. The socket takes a message whole or not at all, so a publish dropped while the
+    /// peer applies back-pressure sends nothing and leaves the publisher as it was.
+    // The slot guard intentionally spans the lazy attach and the send, so a subscription that
+    // takes the endpoint back waits for the send in flight.
     #[allow(clippy::significant_drop_tightening)]
     async fn publish<'msg>(
         &self,

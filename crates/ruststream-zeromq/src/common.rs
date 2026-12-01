@@ -104,10 +104,9 @@ pub(crate) struct Lifecycle {
     /// The client's context on the runtime the broker connected on, which every socket of this
     /// broker is made in.
     context: Context,
-    /// The runtime the broker connected on. A socket registers its connection with the runtime
-    /// that binds or dials it and starts its accept loop and peer tasks there, so every socket
-    /// attaches here and every driver task runs here, whichever runtime asked: a handler on a
-    /// thread of its own publishes from a runtime that stops before the broker does.
+    /// The runtime the broker connected on. Every socket attaches here and the client runs its
+    /// tasks here, whichever runtime asked: a handler on a thread of its own publishes from a
+    /// runtime that stops before the broker does.
     runtime: Handle,
 }
 

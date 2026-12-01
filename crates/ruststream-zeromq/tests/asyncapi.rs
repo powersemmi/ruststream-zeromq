@@ -126,7 +126,7 @@ fn a_fan_out_service_reports_its_own_socket_pair() {
           "servers": {
             "events": {
               "host": "0.0.0.0:5556",
-              "protocolVersion": "3.0",
+              "protocolVersion": "3.1",
               "bindings": {
                 "x-ruststream-zeromq": {
                   "transport": "tcp",

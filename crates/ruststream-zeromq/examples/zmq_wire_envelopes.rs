@@ -7,13 +7,14 @@
 //! cargo test --example zmq_wire_envelopes --features testing,json
 //! ```
 
-
 use ruststream::codec::JsonCodec;
 use ruststream::{Bytes, HeaderMap};
 use serde::{Deserialize, Serialize};
 
 use ruststream_zeromq::ZmqError;
-use ruststream_zeromq::envelope::{Envelope, Framed, Name, NoOp, Opened, Pattern, ReceivedFrames, SealError};
+use ruststream_zeromq::envelope::{
+    Envelope, Framed, Name, NoOp, Opened, Pattern, ReceivedFrames, SealError,
+};
 use ruststream_zeromq::prelude::*;
 
 // --8<-- [start:envelope]

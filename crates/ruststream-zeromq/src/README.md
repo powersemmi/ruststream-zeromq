@@ -1,5 +1,5 @@
 `ZeroMQ` broker for the [RustStream](https://github.com/powersemmi/ruststream) messaging
-framework, over the pure-Rust [`zeromq`](https://docs.rs/zeromq) client on `tcp://` and `ipc://`.
+framework, over the pure-Rust [`omq-tokio`](https://docs.rs/omq-tokio) client on `tcp://` and `ipc://`.
 
 Two processes talk directly, with a documented frame layout between them, so the peer on the
 other side may be written in any language. A service picks one broker per socket pattern:

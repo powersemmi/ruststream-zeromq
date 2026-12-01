@@ -118,10 +118,10 @@ impl Frame {
         if start == 0 && end == self.len() {
             return self.clone();
         }
-        match self.0.as_chunk() {
-            Some(chunk) => Self::from(chunk.slice(start..end)),
-            None => Self(Payload::from_slice(&self.as_bytes()[start..end])),
-        }
+        self.0.as_chunk().map_or_else(
+            || Self(Payload::from_slice(&self.as_bytes()[start..end])),
+            |chunk| Self::from(chunk.slice(start..end)),
+        )
     }
 
     /// The frame as [`Bytes`]: shared with the frame where it is held in a buffer, copied where

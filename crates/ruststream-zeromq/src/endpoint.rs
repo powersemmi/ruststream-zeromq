@@ -16,10 +16,10 @@ use crate::error::ZmqError;
 
 /// The ZMTP version the underlying implementation greets a peer with.
 ///
-/// The [`zeromq`](https://docs.rs/zeromq) crate sends `3.0` in every greeting and negotiates no
-/// other, so this is a fact of the client rather than a configured value; the generated document
-/// reports it as the server's protocol version.
-pub(crate) const ZMTP_VERSION: &str = "3.0";
+/// The [`omq-tokio`](https://docs.rs/omq-tokio) client greets with `3.1` and speaks `3.0` to a
+/// peer that greets with it, so this is a fact of the client rather than a configured value; the
+/// generated document reports it as the server's protocol version.
+pub(crate) const ZMTP_VERSION: &str = "3.1";
 
 pub(crate) use sealed::Side;
 

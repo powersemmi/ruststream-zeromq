@@ -216,7 +216,11 @@ fn json_body(size: usize) -> Vec<u8> {
 /// This is what the crate's own publisher writes for a message carrying no headers, spelled out
 /// here so the raw loop puts exactly the same bytes on the wire.
 fn frames(body: &Bytes) -> Message {
-    Message::multipart([Bytes::from_static(NAME.as_bytes()), Bytes::new(), body.clone()])
+    Message::multipart([
+        Bytes::from_static(NAME.as_bytes()),
+        Bytes::new(),
+        body.clone(),
+    ])
 }
 
 /// The address one run owns, and the socket file it has to take away with it.

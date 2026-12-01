@@ -260,7 +260,11 @@ pub fn json_body() -> Vec<u8> {
 /// The three frames of this crate's documented wire layout, name, headers and payload, as a
 /// foreign peer writes them for a message that carries no headers.
 fn frames(body: &Bytes) -> Message {
-    Message::multipart([Bytes::from_static(INPUT.as_bytes()), Bytes::new(), body.clone()])
+    Message::multipart([
+        Bytes::from_static(INPUT.as_bytes()),
+        Bytes::new(),
+        body.clone(),
+    ])
 }
 
 /// A free TCP port on the loopback, as an `omq-tokio` endpoint.
