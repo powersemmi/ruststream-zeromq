@@ -7,15 +7,14 @@ description: "A subscription reads its socket at most read_ahead messages ahead 
 import {Diagram} from '@site/src/components/Diagrams';
 
 export const words = {
-  "title": "A subscription's read-ahead: the message goes down the left column, and a full channel's wait climbs back up the right one to the peer",
+  "title": "A subscription's read-ahead: the message goes down the left column, and a full queue's wait climbs back up the right one to the peer",
   "text": "The diagram as text",
   "peer": ["Peer", "PUSH or PUB send"],
   "kernel": ["Socket buffers", "of the kernel"],
-  "driver": ["Subscription", "reads one message"],
+  "driver": ["Subscription", "hands one message on"],
   "channel": ["Receive queue", "read_ahead per peer"],
   "handler": ["Handler", "or workers(n) lanes"],
-  "full": ["The handler is behind:", "the queue is full"],
-  "stops": ["The client stops", "reading that peer"],
+  "full": ["The queue is full: the client", "stops reading that peer"],
   "fills": ["The buffers fill, and", "the TCP window closes"],
   "waits": ["The peer's send", "waits for room"],
   "pub": ["On PUB/SUB the PUB waits for its slowest matching", "subscriber; a message no filter matches is dropped"]

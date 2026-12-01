@@ -3,8 +3,8 @@ import {lines, word, type Words} from './words';
 
 /*
  * Where the crate sits: the service on top, the core's runtime under it, this crate between the
- * runtime and the zeromq client, and the peers at the bottom, other processes with no server
- * between them. A subscription owns a socket of its own, read by a task of its own; a publisher
+ * runtime and the omq.rs client, and the peers at the bottom, other processes with no server
+ * between them. A subscription owns a socket of its own and reads it directly; a publisher
  * attaches a socket of its own on its first publish.
  */
 export function design(words: Words): {boxes: Box[]; links: Link[]} {

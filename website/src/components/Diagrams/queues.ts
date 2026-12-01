@@ -1,16 +1,16 @@
 import type {Box, Link} from './flow';
 import {lines, word, type Words} from './words';
 
-// The way of one message down each column: the sending socket, the connection it writes, the
+// The way of one message down each column: the sending socket, the peer's send queue, the
 // kernel's buffers, the receiving socket.
 const STEPS = ['send', 'write', 'kernel', 'recv'] as const;
 const COLUMNS = {push: 12, pub: 188} as const;
 
 /*
- * Where a message waits between two zeromq sockets. The client keeps no queue of messages: a
- * PUSH writes into the connection of the peer whose turn it is, a PUB into the connection of
- * every subscriber whose filter matches, one after the other, and a send ends when the frames
- * are written. What holds messages is the kernel's socket buffers at both ends.
+ * Where a message waits between two omq.rs sockets. The client keeps a send queue per peer,
+ * bounded by its high-water mark: a PUSH puts a message into the queue of the peer whose turn it
+ * is, a PUB into the queue of every subscriber whose filter matches. The kernel's socket buffers
+ * at both ends hold what is in flight.
  */
 export function queues(words: Words): {boxes: Box[]; links: Link[]} {
   const boxes: Box[] = [

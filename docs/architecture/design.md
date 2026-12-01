@@ -15,7 +15,7 @@ export const words = {
   "core": "RustStream core",
   "runtime": ["Runtime: dispatch, codecs, retries,", "batches assembled on the client"],
   "crate": "ruststream-zeromq",
-  "subscriptions": ["Subscription: reads", "its socket, a queue", "per peer, read_ahead deep"],
+  "subscriptions": ["Subscription:", "reads its socket,", "read_ahead per peer"],
   "publishers": ["Publisher: a socket", "bind: at startup", "dial: first publish"],
   "brokers": ["ZmqQueue, ZmqFanout,", "ZmqRpc"],
   "lifecycle": ["Shared state: the", "endpoint, the bound", "listener, closed"],
