@@ -964,14 +964,11 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
                         reason: "no responder subscription is attached".to_owned(),
                     }));
                 };
-                let sent = socket.send(message).await;
+                // A ROUTER with room takes the answer at once; the connect side's rule is the one
+                // that applies, since the peer an answer goes to is attached already.
+                let sent = send(socket, Side::Connect, name, message).await;
                 drop(guard);
-                sent.map_err(|e| {
-                    PublishMessageError::new(ZmqError::Send {
-                        name: name.to_owned(),
-                        reason: e.to_string(),
-                    })
-                })
+                sent.map_err(|unsent| PublishMessageError::new(unsent.error))
             }
             #[cfg(feature = "testing")]
             ReplyRoute::InProcess(bus) => Ok(bus.reply(&self.envelope, name, message)?),
