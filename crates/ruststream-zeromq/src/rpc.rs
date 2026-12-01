@@ -129,9 +129,10 @@ use tokio::sync::OnceCell;
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
 use crate::common::{
-    DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Read, SharedLifecycle, WireSubscriber, send,
+    DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Read, SharedLifecycle, Waits, WireSubscriber,
+    send,
 };
-use crate::endpoint::{Endpoint, EndpointRole, Side, ZmqEndpoint};
+use crate::endpoint::{Endpoint, EndpointRole, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frame, Frames, Pattern};
 use crate::error::ZmqError;
 #[cfg(feature = "testing")]
@@ -960,7 +961,7 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
                 };
                 // A ROUTER with room takes the answer at once; the connect side's rule is the one
                 // that applies, since the peer an answer goes to is attached already.
-                let sent = send(socket, Side::Connect, name, message).await;
+                let sent = send(socket, Waits::ForRoom, name, message).await;
                 drop(guard);
                 sent.map_err(|unsent| PublishMessageError::new(unsent.error))
             }
@@ -1005,7 +1006,7 @@ impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
             })?;
         let (name, request, correlation) = stamped(&self.envelope, msg)?;
         let exchange = async {
-            send(&dealer, Side::Connect, name, request).await?;
+            send(&dealer, Waits::ForRoom, name, request).await?;
             loop {
                 let reply = dealer
                     .recv()

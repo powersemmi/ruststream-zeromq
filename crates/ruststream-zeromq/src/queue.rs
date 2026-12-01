@@ -682,7 +682,6 @@ pub struct ZmqQueuePublisher<Env = Frames> {
 
 /// Attaches a PUSH socket per the endpoint's side, or its in-process counterpart.
 async fn attach(lifecycle: &SharedLifecycle) -> Result<Attached, ZmqError> {
-    let side = lifecycle.endpoint.side();
     #[cfg(feature = "testing")]
     if let Some(bus) = lifecycle.in_process_bus() {
         let local = lifecycle
@@ -691,22 +690,23 @@ async fn attach(lifecycle: &SharedLifecycle) -> Result<Attached, ZmqError> {
         return Ok(Attached::new(
             Sender::InProcess(Arc::clone(bus)),
             local,
-            side,
+            false,
             false,
         ));
     }
     let attaching = Arc::clone(lifecycle);
-    let (outlet, local) = lifecycle
+    let (outlet, local, listens) = lifecycle
         .on_runtime(async move {
             let socket = attaching.socket(SocketType::Push, DEFAULT_READ_AHEAD);
             let attachment = attaching.attach_sender(&socket).await?;
             let local = attachment
                 .local
                 .map(|listener| listener.subscription.clone());
-            Ok((Outlet::new(socket, attachment.listening), local))
+            let listens = attachment.listening.is_some();
+            Ok((Outlet::new(socket, attachment.listening), local, listens))
         })
         .await?;
-    Ok(Attached::new(Sender::Socket(outlet), local, side, false))
+    Ok(Attached::new(Sender::Socket(outlet), local, listens, false))
 }
 
 /// Sends `frames`, written through `envelope`, which the in-process transport reads them back
@@ -723,7 +723,7 @@ async fn send_through<Env: Envelope>(
     frames: Message,
 ) -> Result<(), Unsent> {
     match &attached.socket {
-        Sender::Socket(outlet) => send(&outlet.socket, attached.side, name, frames).await,
+        Sender::Socket(outlet) => send(&outlet.socket, attached.waits(), name, frames).await,
         // The subscription that bound the endpoint takes whatever is pushed into it.
         #[cfg(feature = "testing")]
         Sender::InProcess(bus) => {

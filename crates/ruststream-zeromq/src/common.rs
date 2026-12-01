@@ -5,7 +5,7 @@ use std::future::Future;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::panic;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -481,8 +481,9 @@ pub(crate) struct Attached {
     /// The subscription of this service the socket dials, once it dials one: set at the attach,
     /// or when a subscription of this service takes over the endpoint the socket listened on.
     pub(crate) local: OnceLock<String>,
-    /// The side the socket takes, which decides how long a send waits for a peer.
-    pub(crate) side: Side,
+    /// Set when the socket listens on the endpoint itself, where a send with no peer waits for
+    /// one only so long.
+    listens: Option<PeerWatch>,
     /// Whether the socket is a PUB, which drops a message until a new peer's filter arrives.
     filters: bool,
 }
@@ -491,7 +492,7 @@ impl Attached {
     pub(crate) fn new(
         socket: Sender<Outlet>,
         local: Option<String>,
-        side: Side,
+        listens: bool,
         filters: bool,
     ) -> Self {
         let cell = OnceLock::new();
@@ -501,9 +502,14 @@ impl Attached {
         Self {
             socket,
             local: cell,
-            side,
+            listens: listens.then(PeerWatch::default),
             filters,
         }
+    }
+
+    /// What a send through this socket waits for when its queue is full.
+    pub(crate) fn waits(&self) -> Waits<'_> {
+        self.listens.as_ref().map_or(Waits::ForRoom, Waits::ForPeer)
     }
 
     /// Dials `listener`, the subscription that took the endpoint over, and from then on reaches
@@ -634,7 +640,7 @@ pub(crate) fn dials_the_sender(
 /// waits sends nothing and leaves the socket as it was.
 pub(crate) async fn send(
     socket: &Socket,
-    side: Side,
+    waits: Waits<'_>,
     name: &str,
     message: Message,
 ) -> Result<(), Unsent> {
@@ -646,13 +652,44 @@ pub(crate) async fn send(
             return Err(SendFailure::Wire(err.to_string()).into_unsent(name));
         }
     };
-    if side == Side::Bind && socket.wait_connected(1, PEER_WINDOW).await.is_err() {
-        return Err(SendFailure::NoPeer(message).into_unsent(name));
+    if let Waits::ForPeer(peers) = waits
+        && !peers.confirmed(socket.connections_generation())
+    {
+        let generation = socket.connections_generation();
+        if socket.wait_connected(1, PEER_WINDOW).await.is_err() {
+            return Err(SendFailure::NoPeer(message).into_unsent(name));
+        }
+        peers.confirm(generation);
     }
     socket
         .send(message)
         .await
         .map_err(|err| SendFailure::Wire(err.to_string()).into_unsent(name))
+}
+
+/// What a send with a full queue waits for: room alone, where the peer it is queued to exists
+/// or will, or first a peer, on a socket that listens.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Waits<'a> {
+    ForRoom,
+    ForPeer(&'a PeerWatch),
+}
+
+/// The connection set a listening socket last had a peer in, so a send held back by a full
+/// queue asks the client for its peers only once the set has changed: a socket under back-pressure
+/// then pays a load per send, not a round trip to the client's socket task.
+#[derive(Debug, Default)]
+pub(crate) struct PeerWatch(AtomicU64);
+
+impl PeerWatch {
+    /// Whether the socket had a peer when its connection set was at `generation`.
+    fn confirmed(&self, generation: u64) -> bool {
+        self.0.load(Ordering::Relaxed) == generation.wrapping_add(1)
+    }
+
+    fn confirm(&self, generation: u64) {
+        self.0.store(generation.wrapping_add(1), Ordering::Relaxed);
+    }
 }
 
 /// Why a send did not leave, before it is reported against the name it carried.
@@ -839,7 +876,7 @@ mod tests {
 
         let unsent = send(
             &socket,
-            Side::Bind,
+            Waits::ForPeer(&PeerWatch::default()),
             "jobs",
             Message::single(Bytes::from_static(b"{}")),
         )
@@ -866,7 +903,7 @@ mod tests {
 
         send(
             &socket,
-            Side::Connect,
+            Waits::ForRoom,
             "jobs",
             Message::single(Bytes::from_static(b"{}")),
         )

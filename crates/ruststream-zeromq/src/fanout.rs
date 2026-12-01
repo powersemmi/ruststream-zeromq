@@ -624,7 +624,7 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
         match &attached.socket {
             // A PUB socket takes a message no subscriber matches and drops it, as the pattern
             // drops it, so a send waits only for a slow matching subscriber.
-            Sender::Socket(outlet) => send(&outlet.socket, attached.side, name, frames)
+            Sender::Socket(outlet) => send(&outlet.socket, attached.waits(), name, frames)
                 .await
                 .map_err(|unsent| {
                     envelope::hand_back(&self.envelope, Pattern::PubSub, name, headers, unsent)
@@ -651,7 +651,6 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
 /// arrived, and on the loopback that peer is the subscription a retry copy is published to. The
 /// wait is paid once per publisher, at the attach.
 async fn attach(lifecycle: &SharedLifecycle) -> Result<Attached, ZmqError> {
-    let side = lifecycle.endpoint.side();
     #[cfg(feature = "testing")]
     if let Some(bus) = lifecycle.in_process_bus() {
         let local = lifecycle
@@ -660,7 +659,7 @@ async fn attach(lifecycle: &SharedLifecycle) -> Result<Attached, ZmqError> {
         return Ok(Attached::new(
             Sender::InProcess(Arc::clone(bus)),
             local,
-            side,
+            false,
             true,
         ));
     }
@@ -683,13 +682,14 @@ async fn attach(lifecycle: &SharedLifecycle) -> Result<Attached, ZmqError> {
             let local = attachment
                 .local
                 .map(|listener| listener.subscription.clone());
-            Ok((Outlet::new(socket, attachment.listening), local))
+            let listens = attachment.listening.is_some();
+            Ok((Outlet::new(socket, attachment.listening), local, listens))
         })
         .await?;
     Ok(Attached::new(
         Sender::Socket(outlet.0),
         outlet.1,
-        side,
+        outlet.2,
         true,
     ))
 }
