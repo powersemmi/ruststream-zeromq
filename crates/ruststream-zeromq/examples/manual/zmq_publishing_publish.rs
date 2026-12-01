@@ -69,7 +69,7 @@ where
         _ctx: &mut Context<'_>,
     ) -> Result<(), HandlerOutcome> {
         tracing::info!(order.id, "shipping");
-        // A send waits up to five seconds for a subscriber to attach, then fails.
+        // The feed binds, so a send with no subscriber attached waits up to five seconds, then fails.
         let shipped = Shipped { id: order.id };
         if let Err(err) = outs.get(Events).message(&shipped).publish().await {
             tracing::warn!(subscription = "orders", order.id, error = %err, "shipment not announced");

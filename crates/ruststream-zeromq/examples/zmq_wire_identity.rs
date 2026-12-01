@@ -88,10 +88,10 @@ mod tests {
     use std::{env, process, str};
 
     use bytes::Bytes;
+    use omq_tokio::{Context, Message, Options, SocketType};
     use ruststream::testing::TestApp;
     use ruststream_zeromq::rpc::prelude::*;
     use tokio::time::timeout;
-    use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, ZmqMessage as Frames};
 
     use super::{Answer, Greeting, app, service};
 
@@ -115,15 +115,15 @@ mod tests {
         let tb = TestApp::start_live(service(ZmqEndpoint::bind(address.clone()))).await?;
 
         // The foreign peer: a raw DEALER composing the request by hand.
-        let mut peer = DealerSocket::new();
+        let peer = Context::current().socket(SocketType::Dealer, Options::default());
         peer.connect(&address).await?;
-        let mut request = Frames::from("greeter");
-        request.push_back(Bytes::from_static(
-            b"content-type: application/json\ncorrelation-id: ask-1",
-        ));
-        request.push_back(Bytes::from_static(br#"{"who":"world"}"#));
-        peer.send(request).await?;
-        let answer = timeout(ROUND_TRIP, peer.recv()).await??.into_vec();
+        peer.send(Message::multipart([
+            Bytes::from_static(b"greeter"),
+            Bytes::from_static(b"content-type: application/json\ncorrelation-id: ask-1"),
+            Bytes::from_static(br#"{"who":"world"}"#),
+        ]))
+        .await?;
+        let answer: Vec<Bytes> = timeout(ROUND_TRIP, peer.recv()).await??.iter().collect();
 
         // The ROUTER took the identity frame off: the DEALER reads the three frames behind it.
         assert_eq!(answer.len(), 3, "name, headers, payload: {answer:?}");

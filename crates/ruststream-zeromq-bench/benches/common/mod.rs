@@ -11,7 +11,7 @@
 //!
 //! A scenario runs the service a user writes: the app, built on this crate's production broker
 //! with the constructor a user writes, bound to a TCP port on the loopback, and started through
-//! [`RustStream::start`]. The other end of the socket is a peer: a raw `zeromq` socket on a thread
+//! [`RustStream::start`]. The other end of the socket is a peer: a raw `omq-tokio` socket on a thread
 //! and a tokio runtime of its own, writing the crate's documented three-frame layout the way a
 //! foreign peer writes it by hand.
 //!
@@ -35,7 +35,7 @@
 //! Collection starts switched off and is switched on for [`measure`], which every body wraps its
 //! work in, on the service's thread alone: callgrind keeps its collection state per thread, and
 //! the peer's thread never enters the region. Everything the service's thread does inside the
-//! region is counted: the framework's dispatch and codec, this crate's code, the `zeromq`
+//! region is counted: the framework's dispatch and codec, this crate's code, the `omq-tokio`
 //! client's framing and socket handling, and tokio's share of driving them. [`measure`] is the
 //! only frame that carries its name, because a toggle on a name that also appears inside closure
 //! types switches collection off again one frame deeper. DHAT is pointed at the same frame; the
@@ -57,6 +57,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use gungraun::{Callgrind, Dhat, DhatMetric, EntryPoint, LibraryBenchmarkConfig};
+use omq_tokio::{Context, Message, Options, Socket, SocketType};
 use ruststream::runtime::{
     AppInfo, BrokerScope, Identity, MountChain, MountRoutes, PublishIdentity, RunningApp,
     RustStream,
@@ -66,9 +67,6 @@ use serde::Deserialize;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
-use zeromq::prelude::*;
-use zeromq::util::PeerIdentity;
-use zeromq::{DealerSocket, PushSocket, SocketOptions, ZmqMessage as WireMessage};
 
 // A benchmark measures what ships. The framework's harness feature compiles test hooks into the
 // dispatch path, so a number taken with it on is not the service a user deploys.
@@ -261,14 +259,11 @@ pub fn json_body() -> Vec<u8> {
 
 /// The three frames of this crate's documented wire layout, name, headers and payload, as a
 /// foreign peer writes them for a message that carries no headers.
-fn frames(body: &Bytes) -> WireMessage {
-    let mut message = WireMessage::from(INPUT);
-    message.push_back(Bytes::new());
-    message.push_back(body.clone());
-    message
+fn frames(body: &Bytes) -> Message {
+    Message::multipart([Bytes::from_static(INPUT.as_bytes()), Bytes::new(), body.clone()])
 }
 
-/// A free TCP port on the loopback, as a `zeromq` endpoint.
+/// A free TCP port on the loopback, as an `omq-tokio` endpoint.
 ///
 /// The probe listener is closed before the address is handed out, so this is a claim on a port
 /// the kernel has just said is free rather than a reservation; a bind that loses the race fails
@@ -296,43 +291,45 @@ enum Kind {
 
 /// The peer's socket, on the peer's thread.
 enum PeerSocket {
-    Push(PushSocket),
-    Dealer(DealerSocket),
+    Push(Socket),
+    Dealer(Socket),
 }
 
 impl PeerSocket {
     async fn connect(kind: Kind, address: &str) -> Self {
+        let context = Context::current();
+        let socket = match kind {
+            Kind::Push => context.socket(SocketType::Push, Options::default()),
+            // A fixed identity, so the reply address the service derives from it is the same
+            // on every run.
+            Kind::Dealer => context.socket(
+                SocketType::Dealer,
+                Options::default().identity(Bytes::from_static(b"bench-peer")),
+            ),
+        };
+        socket.connect(address).await.expect("the peer connects");
+        // `connect` dials in the background; the handshake completes while the service's runtime
+        // runs, and the benchmark's start region ends once it has.
+        socket
+            .wait_connected(1, PEER_WAIT)
+            .await
+            .expect("the service accepts the peer");
         match kind {
-            Kind::Push => {
-                let mut socket = PushSocket::new();
-                socket.connect(address).await.expect("the peer connects");
-                Self::Push(socket)
-            }
-            Kind::Dealer => {
-                // A fixed identity, so the reply address the service derives from it is the same
-                // on every run.
-                let mut options = SocketOptions::default();
-                options.peer_identity(
-                    PeerIdentity::try_from(Bytes::from_static(b"bench-peer"))
-                        .expect("a short identity is valid"),
-                );
-                let mut socket = DealerSocket::with_options(options);
-                socket.connect(address).await.expect("the peer connects");
-                Self::Dealer(socket)
-            }
+            Kind::Push => Self::Push(socket),
+            Kind::Dealer => Self::Dealer(socket),
         }
     }
 
-    async fn send(&mut self, message: WireMessage) {
-        let sent = match self {
-            Self::Push(socket) => socket.send(message).await,
-            Self::Dealer(socket) => socket.send(message).await,
-        };
-        sent.expect("the connected service takes the message");
+    async fn send(&self, message: Message) {
+        let (Self::Push(socket) | Self::Dealer(socket)) = self;
+        socket
+            .send(message)
+            .await
+            .expect("the connected service takes the message");
     }
 
     /// Reads `count` answers, when the peer is one that gets answers, and says how many came.
-    async fn answers(&mut self, count: usize) -> usize {
+    async fn answers(&self, count: usize) -> usize {
         let Self::Dealer(socket) = self else {
             return 0;
         };
@@ -412,7 +409,7 @@ async fn converse(kind: Kind, address: &str, messages: usize, talk: Conversation
     talk.bound
         .await
         .expect("the benchmark says when the service is bound");
-    let mut socket = PeerSocket::connect(kind, address).await;
+    let socket = PeerSocket::connect(kind, address).await;
     let _ = talk.connected.send(());
     talk.fill.await.expect("the benchmark says when to write");
     let body = Bytes::from(json_body());

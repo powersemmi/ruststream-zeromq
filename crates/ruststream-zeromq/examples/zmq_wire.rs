@@ -64,11 +64,11 @@ mod tests {
     use std::{env, process, str};
 
     use bytes::Bytes;
+    use omq_tokio::{Context, Message, Options, SocketType};
     use ruststream::testing::TestApp;
     use ruststream_zeromq::Connect;
     use ruststream_zeromq::queue::prelude::*;
     use tokio::time::timeout;
-    use zeromq::{PullSocket, PushSocket, Socket, SocketRecv, SocketSend, ZmqMessage as Frames};
 
     use super::{Done, Job, app, service};
 
@@ -88,10 +88,10 @@ mod tests {
 
     /// Runs the worker over real sockets between a raw PUSH peer and a raw PULL sink, sends
     /// `frames` from the peer, and returns the frames the sink reads.
-    async fn round_trip(frames: Frames) -> Result<Vec<Bytes>, Box<dyn Error>> {
+    async fn round_trip(frames: Message) -> Result<Vec<Bytes>, Box<dyn Error>> {
         let (jobs, jobs_path) = ipc("jobs");
         let (sink, sink_path) = ipc("sink");
-        let mut results = PullSocket::new();
+        let results = Context::current().socket(SocketType::Pull, Options::default());
         results.bind(&sink).await?;
         let tb = TestApp::start_live(service(
             ZmqEndpoint::bind(jobs.clone()),
@@ -99,7 +99,7 @@ mod tests {
         ))
         .await?;
 
-        let mut peer = PushSocket::new();
+        let peer = Context::current().socket(SocketType::Push, Options::default());
         peer.connect(&jobs).await?;
         peer.send(frames).await?;
         let result = timeout(ROUND_TRIP, results.recv()).await??;
@@ -115,14 +115,16 @@ mod tests {
         for path in [jobs_path, sink_path] {
             let _ = fs::remove_file(path);
         }
-        Ok(result.into_vec())
+        Ok(result.iter().collect())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_peer_composes_three_frames_and_reads_three_back() -> Result<(), Box<dyn Error>> {
-        let mut frames = Frames::from("jobs");
-        frames.push_back(Bytes::from_static(b"content-type: application/json"));
-        frames.push_back(Bytes::from_static(br#"{"id":2}"#));
+        let frames = Message::multipart([
+            Bytes::from_static(b"jobs"),
+            Bytes::from_static(b"content-type: application/json"),
+            Bytes::from_static(br#"{"id":2}"#),
+        ]);
 
         let result = round_trip(frames).await?;
 
@@ -135,8 +137,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_two_frame_message_reads_as_headerless() -> Result<(), Box<dyn Error>> {
-        let mut frames = Frames::from("jobs");
-        frames.push_back(Bytes::from_static(br#"{"id":2}"#));
+        let frames = Message::multipart([
+            Bytes::from_static(b"jobs"),
+            Bytes::from_static(br#"{"id":2}"#),
+        ]);
 
         let result = round_trip(frames).await?;
 

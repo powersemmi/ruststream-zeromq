@@ -30,7 +30,7 @@ struct Events;
 #[subscriber("orders")]
 async fn ship(order: &Order, Out(events): Out<impl Publisher, Events>) -> HandlerOutcome {
     tracing::info!(order.id, "shipping");
-    // A send waits up to five seconds for a subscriber to attach, then fails.
+    // The feed binds, so a send with no subscriber attached waits up to five seconds, then fails.
     if let Err(err) = events.message(&Shipped { id: order.id }).publish().await {
         tracing::warn!(subscription = "orders", order.id, error = %err, "shipment not announced");
         return HandlerOutcome::retry();

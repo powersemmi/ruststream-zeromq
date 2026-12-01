@@ -9,12 +9,12 @@
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-//! What this crate costs over the `zeromq` client it wraps, and what the runtime costs on top.
+//! What this crate costs over the `omq-tokio` client it wraps, and what the runtime costs on top.
 //!
 //! Every scenario runs three times over, as three loops that differ in one thing each: what
 //! carries the messages.
 //!
-//! - **raw** - the `zeromq` sockets, driven directly.
+//! - **raw** - the `omq-tokio` sockets, driven directly.
 //! - **adapter** - this crate's own consumer and publisher: [`ZmqQueue`], the subscription it
 //!   opens, the [`Subscriber`] stream it yields, its [`IncomingMessage`] and its `ack`, its
 //!   [`Publisher`]. A loop in the benchmark pulls, decodes, reads a field and settles. No handler,
@@ -87,16 +87,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::StreamExt;
+use omq_tokio::{Context as WireContext, Message, Options, SocketType};
 use ruststream::{AckError, ConnectedBroker, OutgoingMessage, Settle, Subscribe, Subscriber};
 use ruststream_zeromq::queue::prelude::*;
 use serde::Deserialize;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
-use zeromq::prelude::*;
-use zeromq::{
-    PullSocket, PushSocket, RepSocket, ReqSocket, ZmqError as WireError, ZmqMessage as WireMessage,
-};
 
 // A benchmark measures what ships. The framework's harness feature swaps this crate's broker for
 // an in-process stand-in and records what every handler saw, so a number taken with it on is not
@@ -135,12 +132,9 @@ const IN_FLIGHT: usize = 32_768;
 const CHECK_EVERY: usize = 512;
 /// How long a run may go without a delivery before it is called stuck.
 const STALL: Duration = Duration::from_secs(30);
-/// How long a raw send retries while the ZMTP handshake settles.
-///
-/// The implementation hands a message straight back while no peer is attached, which is routine
-/// for the first sends after a dial. This crate's publisher retries on the same terms, so every
-/// loop pays the same check.
-const SEND_RETRY_STEP: Duration = Duration::from_millis(1);
+/// The receive queue of the raw consumer, per peer: the default read-ahead of this crate's
+/// subscription.
+const RAW_READ_AHEAD: u32 = 1_000;
 
 /// Exchanges the round-trip probe takes on one connection.
 const ROUND_TRIPS: usize = 20_000;
@@ -221,11 +215,8 @@ fn json_body(size: usize) -> Vec<u8> {
 ///
 /// This is what the crate's own publisher writes for a message carrying no headers, spelled out
 /// here so the raw loop puts exactly the same bytes on the wire.
-fn frames(body: &Bytes) -> WireMessage {
-    let mut message = WireMessage::from(NAME);
-    message.push_back(Bytes::new());
-    message.push_back(body.clone());
-    message
+fn frames(body: &Bytes) -> Message {
+    Message::multipart([Bytes::from_static(NAME.as_bytes()), Bytes::new(), body.clone()])
 }
 
 /// The address one run owns, and the socket file it has to take away with it.
@@ -409,23 +400,6 @@ where
     }
 }
 
-/// Sends one raw message, retrying while the handshake settles.
-///
-/// `ReturnToSender` hands the message back rather than dropping it, so retrying loses nothing.
-async fn send(socket: &mut PushSocket, message: WireMessage) {
-    let mut pending = message;
-    loop {
-        match socket.send(pending).await {
-            Ok(()) => return,
-            Err(WireError::ReturnToSender { message, .. }) => {
-                pending = message;
-                sleep(SEND_RETRY_STEP).await;
-            }
-            Err(err) => panic!("the socket accepts the message: {err}"),
-        }
-    }
-}
-
 /// What one round trip costs between two peers on this transport.
 ///
 /// PUSH/PULL has no answer to wait for, so the probe is the plainest pair that does: a REQ socket
@@ -433,7 +407,7 @@ async fn send(socket: &mut PushSocket, message: WireMessage) {
 /// It measures the transport rather than this crate, which is what the mark above is about, and it
 /// runs outside every loop so none of them pays for it.
 async fn round_trip(address: &Address) -> Duration {
-    let mut server = RepSocket::new();
+    let server = WireContext::current().socket(SocketType::Rep, Options::default());
     server
         .bind(address.as_str())
         .await
@@ -446,12 +420,12 @@ async fn round_trip(address: &Address) -> Duration {
         }
     });
 
-    let mut client = ReqSocket::new();
+    let client = WireContext::current().socket(SocketType::Req, Options::default());
     client
         .connect(address.as_str())
         .await
         .expect("the REQ socket reaches the REP socket");
-    let body = WireMessage::from(Bytes::from_static(b"ping"));
+    let body = Message::single(Bytes::from_static(b"ping"));
 
     // One exchange outside the measured region, so the ZMTP handshake is not in the average.
     client.send(body.clone()).await.expect("the probe sends");
@@ -472,7 +446,13 @@ async fn round_trip(address: &Address) -> Duration {
 // ---------------------------------------------------------------------------------------------
 
 async fn raw(address: &Address, messages: usize) -> Duration {
-    let mut consumer = PullSocket::new();
+    // The consumer reads ahead as far as this crate's subscription does by default, so the two
+    // queue the same number of messages per peer; the publishing socket keeps the client's
+    // defaults.
+    let consumer = WireContext::current().socket(
+        SocketType::Pull,
+        Options::default().recv_hwm(RAW_READ_AHEAD),
+    );
     consumer
         .bind(address.as_str())
         .await
@@ -485,7 +465,9 @@ async fn raw(address: &Address, messages: usize) -> Duration {
             while let Ok(message) = consumer.recv().await {
                 // Frame 2 of the documented layout. A peer that speaks this wire by hand reads it
                 // the same way, which is what makes this the comparison and not a shortcut.
-                let payload = message.get(2).expect("a message carries its three frames");
+                let payload = message
+                    .part_slice(2)
+                    .expect("a message carries its three frames");
                 let order: Order = serde_json::from_slice(payload).expect("the body decodes");
                 black_box((order.id, order.quantity));
                 // Nothing to settle: the transport performs no acknowledgement, so a loop written
@@ -497,7 +479,7 @@ async fn raw(address: &Address, messages: usize) -> Duration {
         }
     });
 
-    let mut publisher = PushSocket::new();
+    let publisher = WireContext::current().socket(SocketType::Push, Options::default());
     publisher
         .connect(address.as_str())
         .await
@@ -507,7 +489,10 @@ async fn raw(address: &Address, messages: usize) -> Duration {
         if sent % CHECK_EVERY == 0 {
             wait_for_room(sent, &run).await;
         }
-        send(&mut publisher, frames(&body)).await;
+        publisher
+            .send(frames(&body))
+            .await
+            .expect("the PUSH socket takes the message");
     }
 
     drain(&run, "raw").await;
