@@ -43,7 +43,7 @@ messages for all of them. A message no subscriber's filter matches is still drop
 [Queues](zeromq/queues.md) explains.
 
 The handler takes one message at a time unless the mount site asks for more. `workers(n)` runs
-`n` handlers side by side, and a free worker takes the next message from the channel. ZeroMQ
+`n` handlers side by side, and a free worker takes the next message the subscription hands on. ZeroMQ
 messages carry no key, so `workers(n, by_key)` has nothing to hash, and the messages rotate over
 the lanes. A [batch](../components/subscriptions/batches.md) closes at the size the mount site
 names, or 20 milliseconds after its first message.

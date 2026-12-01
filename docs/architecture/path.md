@@ -24,8 +24,8 @@ export const words = {
 
 # Path
 
-The way of one ZeroMQ message through a RustStream service: the socket task, the channel, the
-handler, the reply's frames and the send.
+The way of one ZeroMQ message through a RustStream service: the receive queue, the subscription,
+the handler, the reply's frames and the send.
 
 <Diagram name="path" words={words} />
 
