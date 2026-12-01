@@ -1,43 +1,32 @@
 //! Machinery shared by the three socket patterns.
 
 use std::fmt;
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::panic;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
-use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use aliasable::boxed::AliasableBox;
-use futures::Stream;
 use futures::lock::Mutex;
+use futures::{Stream, StreamExt};
+use omq_tokio::{
+    Context, Endpoint as WireEndpoint, Message, Options, Socket, SocketType, TrySendError,
+};
 use ruststream::{Settle, Subscriber, nonzero};
-use selfie::SelfieMut;
-use selfie::refs::RefType;
 use tokio::runtime::Handle;
-use tokio::sync::{OnceCell, mpsc};
-use tokio::task::JoinHandle;
-use zeromq::prelude::*;
-use zeromq::{Socket, ZmqError as WireError, ZmqResult};
+use tokio::sync::OnceCell;
 
 use crate::endpoint::{Endpoint, Side};
-#[cfg(not(feature = "testing"))]
-use crate::envelope::Frames;
 use crate::error::{ZmqError, box_err};
-use crate::fanout::PubSide;
 #[cfg(feature = "testing")]
 use crate::in_process::{Bus, Deliveries, Registration};
-#[cfg(not(feature = "testing"))]
-use crate::message::ZmqMessage;
 use crate::queue::Attached as QueueAttached;
 
-/// How long a send retries while the ZMTP handshake settles: the implementation returns the
-/// message immediately when no peer is attached yet, which is routine right after `connect`.
-pub(crate) const SEND_RETRY_WINDOW: Duration = Duration::from_secs(5);
-pub(crate) const SEND_RETRY_STEP: Duration = Duration::from_millis(50);
+/// How long a publish on the bind side waits for a peer to attach before it fails, and how long
+/// a fan-out publisher that dials a subscription of this service waits for its filter.
+pub(crate) const PEER_WINDOW: Duration = Duration::from_secs(5);
 
 /// How long a partial batch waits for more deliveries after its first one.
 ///
@@ -47,21 +36,30 @@ pub(crate) const SEND_RETRY_STEP: Duration = Duration::from_millis(50);
 /// subscription far less than the round trip it is waiting on anyway.
 pub(crate) const BATCH_MAX_WAIT: Duration = Duration::from_millis(20);
 
-/// How many deliveries a subscription reads off its socket ahead of the handler, unless its
-/// broker names another bound: the receive high-water mark `ZeroMQ` itself gives a socket.
+/// How many deliveries a subscription reads off each peer ahead of the handler, unless its broker
+/// names another bound: the receive high-water mark `ZeroMQ` itself gives a socket.
 pub(crate) const DEFAULT_READ_AHEAD: NonZeroUsize = nonzero!(1000_usize);
 
-/// The channel between a subscription's driver task and its handler, `read_ahead` deep.
-///
-/// Bounded, so a full channel stops the driver, the driver stops reading the socket, and the
-/// socket holds the sender back: a handler slower than the wire slows the wire down instead of
-/// accumulating the difference in memory. The bound is the connected form's own, taken from the
-/// broker it was connected from, so clones sharing one lifecycle keep their own bounds.
-pub(crate) fn delivery_channel<Message>(
-    read_ahead: NonZeroUsize,
-) -> (DeliverySender<Message>, DeliveryReceiver<Message>) {
-    let (tx, rx) = mpsc::channel(read_ahead.get());
-    (tx, DeliveryReceiver::Driver(rx))
+/// How many frame tables a publisher keeps for the messages it sends; a publisher with more
+/// messages queued than this takes a fresh table for the rest.
+pub(crate) const POOLED_TABLES: usize = 64;
+
+/// The frames a table holds: the largest built-in layout and the identity frame of a reply.
+pub(crate) const FRAME_TABLE: usize = 4;
+
+/// A socket of `kind` on the broker's context, with the options every socket of this crate takes:
+/// a receive queue of `read_ahead` messages per peer, a PUB that waits for a slow subscriber
+/// instead of dropping its messages, and a ROUTER that reports an answer to a peer that has gone.
+pub(crate) fn socket(context: &Context, kind: SocketType, read_ahead: NonZeroUsize) -> Socket {
+    let read_ahead = u32::try_from(read_ahead.get()).unwrap_or(u32::MAX);
+    let options = Options::default()
+        .recv_hwm(read_ahead)
+        .router_mandatory(true);
+    let options = Options {
+        xpub_nodrop: true,
+        ..options
+    };
+    context.socket(kind, options)
 }
 
 /// What a broker connected in the test harness runs over: the ZMTP sockets `connect` attaches,
@@ -100,6 +98,9 @@ pub(crate) struct Lifecycle {
     /// nowhere to send.
     dialer: OnceCell<String>,
     pub(crate) closed: AtomicBool,
+    /// The client's context on the runtime the broker connected on, which every socket of this
+    /// broker is made in.
+    context: Context,
     /// The runtime the broker connected on. A socket registers its connection with the runtime
     /// that binds or dials it and starts its accept loop and peer tasks there, so every socket
     /// attaches here and every driver task runs here, whichever runtime asked: a handler on a
@@ -151,6 +152,7 @@ impl Lifecycle {
             dialer: OnceCell::new(),
             closed: AtomicBool::new(false),
             // Built inside `connect`, which the runtime the broker connects on polls.
+            context: Context::current(),
             runtime: Handle::current(),
         }
     }
@@ -172,12 +174,6 @@ impl Lifecycle {
             Transport::Sockets => None,
             Transport::InProcess(bus) => Some(bus),
         }
-    }
-
-    /// Whether this broker dials the endpoint, so a sending socket's only peer is the one at
-    /// that address.
-    pub(crate) fn dials(&self) -> bool {
-        self.endpoint.side() == Side::Connect
     }
 
     /// The subscription of this service that dialed the endpoint, or `None` until one has.
@@ -215,12 +211,9 @@ impl Lifecycle {
         }
     }
 
-    /// Starts a subscription's driver task on the runtime the broker connected on.
-    pub(crate) fn spawn<Task>(&self, task: Task) -> JoinHandle<()>
-    where
-        Task: Future<Output = ()> + Send + 'static,
-    {
-        self.runtime.spawn(task)
+    /// A socket of `kind` on this broker's context, reading `read_ahead` messages ahead per peer.
+    pub(crate) fn socket(&self, kind: SocketType, read_ahead: NonZeroUsize) -> Socket {
+        socket(&self.context, kind, read_ahead)
     }
 
     pub(crate) fn ensure_open(&self) -> Result<(), ZmqError> {
@@ -236,9 +229,9 @@ impl Lifecycle {
     ///
     /// On the bind side the answer is the slot the subscription holds: the subscription keeps it
     /// for as long as it is open, and dropping it frees the endpoint for the next one.
-    pub(crate) async fn attach_receiver<S: Socket>(
+    pub(crate) async fn attach_receiver(
         &self,
-        socket: &mut S,
+        socket: &Socket,
         subscription: &str,
     ) -> Result<Option<BoundSlot>, ZmqError> {
         match self.endpoint.side() {
@@ -396,39 +389,80 @@ impl Lifecycle {
 
     /// Attaches a sending socket per [`send_target`](Self::send_target), and returns the local
     /// listener it dialed, if it dialed one.
-    pub(crate) async fn attach_sender<S: Socket>(
-        &self,
-        socket: &mut S,
-    ) -> Result<Option<Arc<Listener>>, ZmqError> {
+    pub(crate) async fn attach_sender(&self, socket: &Socket) -> Result<Attachment, ZmqError> {
         attach_to(socket, self.send_target()).await
     }
 }
 
-/// Attaches a sending socket to `target`, a place [`Lifecycle::send_target`] named, and returns
-/// the local listener it dialed, if it dialed one.
-pub(crate) async fn attach_to<S: Socket>(
-    socket: &mut S,
+/// Where a sending socket attached: the local listener it dialed, if it dialed one, and the
+/// address it listens on itself, if it does.
+#[derive(Debug, Default)]
+pub(crate) struct Attachment {
+    pub(crate) local: Option<Arc<Listener>>,
+    pub(crate) listening: Option<WireEndpoint>,
+}
+
+/// Attaches a sending socket to `target`, a place [`Lifecycle::send_target`] named.
+pub(crate) async fn attach_to(
+    socket: &Socket,
     target: SendTarget<'_>,
-) -> Result<Option<Arc<Listener>>, ZmqError> {
-    let outcome = match &target {
-        SendTarget::Listen(address) => socket.bind(address).await.map(|_| ()),
-        SendTarget::Dial(address) => socket.connect(address).await,
-        SendTarget::Local(listener) => socket.connect(&listener.address).await,
-    };
-    outcome.map_err(|e| ZmqError::Endpoint {
+) -> Result<Attachment, ZmqError> {
+    let refused = |e| ZmqError::Endpoint {
         endpoint: target.address().to_owned(),
         source: box_err(e),
-    })?;
-    Ok(match target {
-        SendTarget::Local(listener) => Some(listener),
-        SendTarget::Dial(_) | SendTarget::Listen(_) => None,
+    };
+    Ok(match &target {
+        SendTarget::Listen(address) => Attachment {
+            local: None,
+            listening: Some(socket.bind(*address).await.map_err(refused)?),
+        },
+        SendTarget::Dial(address) => {
+            socket.connect(*address).await.map_err(refused)?;
+            Attachment::default()
+        }
+        SendTarget::Local(listener) => {
+            socket
+                .connect(listener.address.as_str())
+                .await
+                .map_err(refused)?;
+            Attachment {
+                local: Some(Arc::clone(listener)),
+                listening: None,
+            }
+        }
     })
+}
+
+/// A sending socket, and the address it listens on when it listens on the endpoint itself.
+#[derive(Debug)]
+pub(crate) struct Outlet {
+    pub(crate) socket: Socket,
+    listening: Option<WireEndpoint>,
+}
+
+impl Outlet {
+    pub(crate) const fn new(socket: Socket, listening: Option<WireEndpoint>) -> Self {
+        Self { socket, listening }
+    }
+
+    /// Closes the socket and the listener it holds, and waits until the listener has let its
+    /// address go, so a subscription can bind it next.
+    pub(crate) async fn release(self) {
+        if let Some(listening) = self.listening
+            && let Err(err) = self.socket.unbind(listening).await
+        {
+            tracing::warn!(error = %err, "a publisher's listener did not close cleanly");
+        }
+        if let Err(err) = self.socket.close().await {
+            tracing::warn!(error = %err, "a publisher's socket did not close cleanly");
+        }
+    }
 }
 
 /// A publisher slot of this service whose socket listens on the endpoint itself.
 pub(crate) enum OwnListener {
     Queue(Weak<Mutex<Option<QueueAttached>>>),
-    Fanout(Weak<Mutex<Option<Sender<PubSide>>>>),
+    Fanout(Weak<Mutex<Option<Sender<Outlet>>>>),
 }
 
 impl fmt::Debug for OwnListener {
@@ -463,20 +497,12 @@ impl OwnListener {
             Self::Fanout(slot) => {
                 if let Some(slot) = slot.upgrade() {
                     let sender = slot.lock().await.take();
-                    if let Some(Sender::Socket(PubSide::Remote(mut socket))) = sender {
-                        release(&mut socket).await;
+                    if let Some(Sender::Socket(outlet)) = sender {
+                        outlet.release().await;
                     }
                 }
             }
         }
-    }
-}
-
-/// Closes every listener `socket` holds and waits until each has let its address go, so a
-/// subscription can bind it next.
-pub(crate) async fn release<S: Socket>(socket: &mut S) {
-    for err in socket.unbind_all().await {
-        tracing::warn!(error = %err, "a publisher's listener did not close cleanly");
     }
 }
 
@@ -546,51 +572,57 @@ pub(crate) fn dials_the_sender(
     }
 }
 
-/// Sends with a bounded retry while the handshake settles; `ReturnToSender` hands the message
-/// back, so nothing is lost by retrying.
-pub(crate) async fn send_with_retry<S: SocketSend>(
-    socket: &mut S,
+/// Hands `message` to `socket` under `name`.
+///
+/// A queue with room takes it at once, without a look at the clock. A full one waits: for room,
+/// where peers are attached, and on the bind side for a peer to attach, for [`PEER_WINDOW`] at
+/// most; a send on the connect side is queued to the peer before it is up, so it waits only for
+/// room.
+///
+/// # Cancel safety
+///
+/// Cancel-safe: the client takes a message whole or not at all, so a send dropped while it
+/// waits sends nothing and leaves the socket as it was.
+pub(crate) async fn send(
+    socket: &Socket,
+    side: Side,
     name: &str,
-    message: zeromq::ZmqMessage,
+    message: Message,
 ) -> Result<(), Unsent> {
-    retry(Plain(socket), message)
-        .await
-        .map_err(|failure| failure.into_unsent(name))
-}
-
-/// One attempt at handing a message to a socket, which [`retry`] repeats while the handshake
-/// settles.
-trait Offer {
-    fn offer(&mut self, message: zeromq::ZmqMessage) -> impl Future<Output = ZmqResult<()>> + Send;
-}
-
-/// A socket offered a message directly, in the caller's future.
-struct Plain<'a, S>(&'a mut S);
-
-impl<S: SocketSend> Offer for Plain<'_, S> {
-    fn offer(&mut self, message: zeromq::ZmqMessage) -> impl Future<Output = ZmqResult<()>> + Send {
-        self.0.send(message)
+    let message = match socket.try_send(message) {
+        Ok(()) => return Ok(()),
+        Err(TrySendError::Full(message)) => message,
+        Err(TrySendError::Closed) => return Err(SendFailure::Closed.into_unsent(name)),
+        Err(TrySendError::Error(err)) => {
+            return Err(SendFailure::Wire(err.to_string()).into_unsent(name));
+        }
+    };
+    if side == Side::Bind && socket.wait_connected(1, PEER_WINDOW).await.is_err() {
+        return Err(SendFailure::NoPeer(message).into_unsent(name));
     }
+    socket
+        .send(message)
+        .await
+        .map_err(|err| SendFailure::Wire(err.to_string()).into_unsent(name))
 }
 
 /// Why a send did not leave, before it is reported against the name it carried.
 #[derive(Debug)]
 pub(crate) enum SendFailure {
-    /// No peer attached within the retry window. The client handed the frames back.
-    NoPeer(zeromq::ZmqMessage),
+    /// No peer attached within the window. The client handed the frames back.
+    NoPeer(Message),
+    /// The socket is closed.
+    Closed,
     /// The socket refused the message for another reason.
-    Wire(WireError),
+    Wire(String),
 }
 
 impl SendFailure {
-    pub(crate) fn into_error(self, name: &str) -> ZmqError {
-        self.into_unsent(name).error
-    }
-
     pub(crate) fn into_unsent(self, name: &str) -> Unsent {
         let (reason, frames) = match self {
             Self::NoPeer(frames) => ("no connected peer".to_owned(), Some(frames)),
-            Self::Wire(err) => (err.to_string(), None),
+            Self::Closed => ("the socket is closed".to_owned(), None),
+            Self::Wire(reason) => (reason, None),
         };
         Unsent {
             error: ZmqError::Send {
@@ -607,7 +639,7 @@ impl SendFailure {
 #[derive(Debug)]
 pub(crate) struct Unsent {
     pub(crate) error: ZmqError,
-    pub(crate) frames: Option<zeromq::ZmqMessage>,
+    pub(crate) frames: Option<Message>,
 }
 
 impl From<Unsent> for ZmqError {
@@ -616,253 +648,44 @@ impl From<Unsent> for ZmqError {
     }
 }
 
-/// Offers `message` to `send` until it is taken, while the handshake settles.
-///
-/// The window is the time the peer is given to appear, so it opens at the first refusal rather
-/// than at the call: a send that is taken keeps the clock out of the publish path entirely.
-async fn retry<Attempt: Offer>(
-    mut attempt: Attempt,
-    message: zeromq::ZmqMessage,
-) -> Result<(), SendFailure> {
-    let mut pending = message;
-    let mut deadline = None;
-    loop {
-        match attempt.offer(pending).await {
-            Ok(()) => return Ok(()),
-            Err(WireError::ReturnToSender { message, .. }) => {
-                match deadline {
-                    None => deadline = Some(tokio::time::Instant::now() + SEND_RETRY_WINDOW),
-                    Some(at) if tokio::time::Instant::now() >= at => {
-                        return Err(SendFailure::NoPeer(message));
-                    }
-                    Some(_) => {}
-                }
-                pending = message;
-                tokio::time::sleep(SEND_RETRY_STEP).await;
-            }
-            Err(err) => return Err(SendFailure::Wire(err)),
-        }
-    }
-}
+/// Reads what a subscription's socket received into the delivery its subscriber yields.
+pub(crate) trait Read: Send + Sync + 'static {
+    /// The delivery.
+    type Item: Send + 'static;
 
-/// The send the client returns for a socket, borrowing the socket for `'socket`.
-struct ClientSend;
-
-impl<'socket> RefType<'socket> for ClientSend {
-    type Ref = Pin<Box<dyn Future<Output = ZmqResult<()>> + Send + 'socket>>;
-}
-
-/// A socket at a fixed place on the heap, where the send in flight borrows it.
-type Held<S> = Pin<AliasableBox<S>>;
-
-/// A send in flight, stored beside the outbox it borrows its socket from.
-type InFlightSend<S> = SelfieMut<'static, AliasableBox<S>, ClientSend>;
-
-/// A sending socket whose send outlives the publish that started it.
-///
-/// The client's round-robin send takes the peer it picked out of rotation and puts it back only
-/// once the frames are queued, so a send dropped while the peer applies back-pressure loses that
-/// peer for good: with one peer, every later send reports no connected peer. Each send therefore
-/// lives here rather than in the caller's future, borrowing the socket the outbox keeps on the
-/// heap. A publish dropped mid-send leaves it parked, and the next publish completes it before
-/// starting its own. The retry wait runs outside it, with the socket back here, so a publish
-/// dropped while it waits sends nothing.
-///
-/// The socket is boxed once, when the outbox is made. A send is the client's own boxed future,
-/// stored and polled as the client returned it, so a publish adds no allocation and no indirect
-/// call to what the client already spends on it.
-pub(crate) struct Outbox<S: 'static> {
-    /// The socket while no send is in flight; the send holds it otherwise.
-    socket: Option<Held<S>>,
-    send: Option<InFlightSend<S>>,
-    /// The name of a message whose publish was dropped mid-send, kept to report a failure of that
-    /// send against it.
-    dropped: Option<String>,
-}
-
-impl<S> Outbox<S>
-where
-    S: SocketSend + Send + Unpin + 'static,
-{
-    pub(crate) fn new(socket: S) -> Self {
-        Self {
-            socket: Some(AliasableBox::from_unique_pin(Box::pin(socket))),
-            send: None,
-            dropped: None,
-        }
-    }
-
-    /// Hands the socket back, once a send a dropped publish left parked has completed.
-    pub(crate) async fn into_socket(mut self) -> Option<S> {
-        self.complete_dropped().await;
-        self.socket
-            .take()
-            .map(|held| *AliasableBox::into_unique(Pin::into_inner(held)))
-    }
-
-    /// Sends `message` under `name` with the handshake retry, after completing a send whose
-    /// publish was dropped.
-    ///
-    /// # Cancel safety
-    ///
-    /// Cancel-safe. Dropped before the socket takes the message, it sends nothing; dropped
-    /// after, it leaves the send parked for the next call to complete.
-    pub(crate) async fn send(
-        &mut self,
-        name: &str,
-        message: zeromq::ZmqMessage,
-    ) -> Result<(), Unsent> {
-        if self.send.is_some() {
-            self.complete_dropped().await;
-        }
-        retry(Parked { outbox: self, name }, message)
-            .await
-            .map_err(|failure| failure.into_unsent(name))
-    }
-
-    /// Completes the send a dropped publish left parked and puts the socket back. Its outcome
-    /// has no caller left, so a failure is logged against the message's name.
-    async fn complete_dropped(&mut self) {
-        let Some(send) = self.send.as_mut() else {
-            return;
-        };
-        let outcome = poll_fn(|cx| send.with_referential_mut(|send| send.as_mut().poll(cx))).await;
-        self.socket = self.send.take().map(SelfieMut::into_owned);
-        let name = self.dropped.take().unwrap_or_default();
-        if let Err(err) = outcome {
-            let error = SendFailure::Wire(err).into_error(&name);
-            tracing::warn!(
-                name = %name,
-                error = %error,
-                "a message whose publish was dropped mid-send did not leave"
-            );
-        }
-    }
-}
-
-/// A socket offered a message through its outbox, where a dropped offer stays parked.
-struct Parked<'a, S: 'static> {
-    outbox: &'a mut Outbox<S>,
-    name: &'a str,
-}
-
-impl<S> Offer for Parked<'_, S>
-where
-    S: SocketSend + Send + Unpin + 'static,
-{
-    #[inline]
-    fn offer(&mut self, message: zeromq::ZmqMessage) -> impl Future<Output = ZmqResult<()>> + Send {
-        let socket = self
-            .outbox
-            .socket
-            .take()
-            .expect("a parked send completes before the next offer");
-        self.outbox.send = Some(SelfieMut::new(socket, |socket| {
-            Pin::into_inner(socket).send(message)
-        }));
-        Sending {
-            outbox: &mut *self.outbox,
-            name: self.name,
-            done: false,
-        }
-    }
-}
-
-/// The send an offer started, polled in its outbox. Dropped before it completes, it leaves the
-/// send parked there under the message's name.
-struct Sending<'a, S: 'static> {
-    outbox: &'a mut Outbox<S>,
-    name: &'a str,
-    done: bool,
-}
-
-impl<S> Future for Sending<'_, S> {
-    type Output = ZmqResult<()>;
-
-    #[inline]
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ZmqResult<()>> {
-        let this = &mut *self;
-        let send = this
-            .outbox
-            .send
-            .as_mut()
-            .expect("the send stays in the outbox until it completes");
-        let outcome = ready!(send.with_referential_mut(|send| send.as_mut().poll(cx)));
-        this.outbox.socket = this.outbox.send.take().map(SelfieMut::into_owned);
-        this.done = true;
-        Poll::Ready(outcome)
-    }
-}
-
-impl<S> Drop for Sending<'_, S> {
-    fn drop(&mut self) {
-        if !self.done {
-            self.outbox.dropped = Some(self.name.to_owned());
-        }
-    }
+    /// The delivery `frames` make, `None` for a message the subscription skips.
+    fn read(&self, frames: Message) -> Option<Result<Self::Item, ZmqError>>;
 }
 
 /// What keeps a subscription's deliveries coming, and stops them when the subscription goes.
 ///
-/// Over sockets it is the driver task that owns the socket (every operation takes `&mut self`),
-/// and dropping the handle aborts it, which is the only reliable teardown: a receive on a
-/// peerless socket pends forever by design of the implementation. In process it is the
-/// subscription's place on the transport, which dropping gives up.
+/// Over sockets it is the subscription's socket, which its stream reads directly: the client
+/// holds the received messages in a queue per peer, `read_ahead` deep, so a handler that falls
+/// behind stops the reading of that peer and the peer's send waits. Dropping the subscription
+/// drops the socket, which closes it. In process it is the subscription's place on the
+/// transport, which dropping gives up.
 ///
-/// The handle, not the task, holds the endpoint a bound subscription took: an aborted task is
-/// dropped later, on whichever worker next runs it, so a slot held there would keep the endpoint
-/// taken for a moment after the subscription is gone. Held here, it is free once the subscription
-/// is dropped.
-pub(crate) enum DriverHandle {
-    Task(JoinHandle<()>, Option<BoundSlot>),
-    /// The subscription's place on the transport, and the endpoint it holds when it binds, as
-    /// its socket would hold the listener.
+/// The endpoint a bound subscription took is held beside it, and is free once the subscription is
+/// dropped.
+pub(crate) enum DeliveryReceiver<Reader: Read> {
+    Socket {
+        socket: Socket,
+        reader: Reader,
+        _slot: Option<BoundSlot>,
+    },
     #[cfg(feature = "testing")]
-    InProcess(Registration, Option<BoundSlot>),
+    InProcess {
+        rx: Deliveries<Reader::Item>,
+        registration: Registration,
+        _slot: Option<BoundSlot>,
+    },
 }
 
-// A production subscription holds its driver task and the endpoint it bound, nothing beside them.
-#[cfg(not(feature = "testing"))]
-const _: () =
-    assert!(size_of::<DriverHandle>() == size_of::<(JoinHandle<()>, Option<BoundSlot>)>());
-
-impl Drop for DriverHandle {
+#[cfg(feature = "testing")]
+impl<Reader: Read> Drop for DeliveryReceiver<Reader> {
     fn drop(&mut self) {
-        match self {
-            Self::Task(task, _slot) => task.abort(),
-            #[cfg(feature = "testing")]
-            Self::InProcess(registration, _slot) => registration.give_up(),
-        }
-    }
-}
-
-/// The driver task's end of a subscription's delivery channel.
-pub(crate) type DeliverySender<Message> = mpsc::Sender<Result<Message, ZmqError>>;
-
-/// The handler's end of a subscription's delivery channel: the driver task's bounded channel, or,
-/// in process, the channel the transport hands deliveries to.
-///
-/// Without the `testing` feature it is the driver's receiver itself: one variant, no tag, no
-/// branch.
-pub(crate) enum DeliveryReceiver<Message> {
-    Driver(mpsc::Receiver<Result<Message, ZmqError>>),
-    #[cfg(feature = "testing")]
-    InProcess(Deliveries<Message>),
-}
-
-// A production subscription reads its driver's channel and nothing beside it.
-#[cfg(not(feature = "testing"))]
-const _: () = assert!(
-    size_of::<DeliveryReceiver<ZmqMessage<Frames>>>()
-        == size_of::<mpsc::Receiver<Result<ZmqMessage, ZmqError>>>()
-);
-
-impl<Message> DeliveryReceiver<Message> {
-    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Message, ZmqError>>> {
-        match self {
-            Self::Driver(rx) => rx.poll_recv(cx),
-            #[cfg(feature = "testing")]
-            Self::InProcess(rx) => rx.poll_recv(cx),
+        if let Self::InProcess { registration, .. } = self {
+            registration.give_up();
         }
     }
 }
@@ -881,144 +704,113 @@ pub(crate) enum Sender<S> {
     },
 }
 
-/// The socket side of any subscription: the driver task's channel, one delivery at a time, which
-/// is all a receive on a ZMTP socket yields.
+/// The socket side of any subscription, one delivery at a time, which is all a receive on a ZMTP
+/// socket yields.
 ///
 /// The public subscribers wrap it - the batching patterns through the framework's client-side
 /// buffer, the request-reply one directly.
-pub(crate) struct WireSubscriber<Message> {
-    pub(crate) rx: DeliveryReceiver<Message>,
-    pub(crate) _driver: DriverHandle,
+pub(crate) struct WireSubscriber<Reader: Read> {
+    pub(crate) rx: DeliveryReceiver<Reader>,
 }
 
-impl<Message: Settle> Subscriber for WireSubscriber<Message> {
-    type Message = Message;
+impl<Reader> Subscriber for WireSubscriber<Reader>
+where
+    Reader: Read,
+    Reader::Item: Settle,
+{
+    type Message = Reader::Item;
     type Error = ZmqError;
 
-    fn stream(&mut self) -> impl Stream<Item = Result<Message, ZmqError>> + Send + '_ {
-        // Poll the channel in place rather than wrapping it in an owning stream, so `stream`
-        // can be called again after the returned stream is dropped (the runtime and the
-        // conformance helpers re-enter it per call).
-        futures::stream::poll_fn(move |cx| self.rx.poll_recv(cx))
+    fn stream(&mut self) -> impl Stream<Item = Result<Reader::Item, ZmqError>> + Send + '_ {
+        // Made per call over the socket the subscriber keeps, so `stream` can be called again
+        // after the returned stream is dropped (the runtime and the conformance helpers re-enter
+        // it per call); a message the client has not yet handed over stays in its queue.
+        #[cfg(feature = "testing")]
+        {
+            match &mut self.rx {
+                DeliveryReceiver::Socket { socket, reader, .. } => {
+                    futures::future::Either::Left(read_socket(socket, reader))
+                }
+                DeliveryReceiver::InProcess { rx, .. } => {
+                    futures::future::Either::Right(futures::stream::poll_fn(move |cx| {
+                        rx.poll_recv(cx)
+                    }))
+                }
+            }
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            let DeliveryReceiver::Socket { socket, reader, .. } = &mut self.rx;
+            read_socket(socket, reader)
+        }
     }
+}
+
+/// The deliveries `socket` receives, each read through `reader`. It ends when the socket closes.
+fn read_socket<'a, Reader: Read>(
+    socket: &'a Socket,
+    reader: &'a Reader,
+) -> impl Stream<Item = Result<Reader::Item, ZmqError>> + Send + 'a {
+    socket.message().filter_map(move |received| {
+        std::future::ready(match received {
+            Ok(frames) => reader.read(frames),
+            Err(err) => Some(Err(ZmqError::Receive(err.to_string()))),
+        })
+    })
 }
 
 pub(crate) type SharedLifecycle = Arc<Lifecycle>;
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
-    use std::sync::Mutex;
-
-    use async_trait::async_trait;
     use bytes::Bytes;
-    use futures::poll;
-    use tokio::sync::Notify;
-    use tokio::time::advance;
 
     use super::*;
 
-    /// A socket that refuses the first send the way a peerless one does, after taking `stall` off
-    /// the clock: the handshake a freshly dialled socket is still settling takes time of its own.
-    struct Handshaking {
-        refusals: usize,
-        stall: Duration,
-        stalled: bool,
-    }
-
-    #[async_trait]
-    impl SocketSend for Handshaking {
-        async fn send(&mut self, message: zeromq::ZmqMessage) -> ZmqResult<()> {
-            if self.refusals == 0 {
-                return Ok(());
-            }
-            if !self.stalled {
-                self.stalled = true;
-                advance(self.stall).await;
-            }
-            self.refusals -= 1;
-            Err(WireError::ReturnToSender {
-                reason: "no peer",
-                message,
-            })
-        }
-    }
-
-    /// The window is the time the peer is given to appear, so it starts when the peer first
-    /// refuses. A send that took longer than the window to reach that refusal has not used the
-    /// window up - and a send that succeeds asks the clock nothing at all.
+    /// A PUSH socket that binds and has no peer holds a message back for the window, then hands
+    /// it back whole with the reason.
     #[tokio::test(start_paused = true)]
-    async fn the_retry_window_starts_when_the_peer_first_refuses() {
-        let mut socket = Handshaking {
-            refusals: 1,
-            stall: SEND_RETRY_WINDOW + Duration::from_secs(1),
-            stalled: false,
-        };
+    async fn a_bound_send_with_no_peer_fails_after_the_window() {
+        let socket = socket(&Context::current(), SocketType::Push, DEFAULT_READ_AHEAD);
+        socket
+            .bind("tcp://127.0.0.1:0")
+            .await
+            .expect("the socket binds");
 
-        send_with_retry(
-            &mut socket,
-            "orders",
-            zeromq::ZmqMessage::from(Bytes::from_static(b"{}")),
+        let unsent = send(
+            &socket,
+            Side::Bind,
+            "jobs",
+            Message::single(Bytes::from_static(b"{}")),
         )
         .await
-        .expect("the peer refused once and then took the message");
-    }
+        .expect_err("no peer attaches");
 
-    /// A socket whose first send waits for the peer to open a gate, as one under back-pressure
-    /// does, and which records the payload of every send it completes.
-    struct Gated {
-        gate: Arc<Notify>,
-        held: bool,
-        sent: Arc<Mutex<Vec<Bytes>>>,
-    }
-
-    #[async_trait]
-    impl SocketSend for Gated {
-        async fn send(&mut self, message: zeromq::ZmqMessage) -> ZmqResult<()> {
-            if self.held {
-                self.gate.notified().await;
-                self.held = false;
-            }
-            let payload = message.get(0).cloned().unwrap_or_default();
-            self.sent.lock().expect("not poisoned").push(payload);
-            Ok(())
-        }
-    }
-
-    /// A send dropped while the socket holds it stays with the outbox, and the next send
-    /// completes it before its own: nothing the dropped publish handed over is lost or reordered.
-    #[tokio::test]
-    async fn a_send_dropped_mid_flight_completes_before_the_next() {
-        let gate = Arc::new(Notify::new());
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let mut outbox = Outbox::new(Gated {
-            gate: Arc::clone(&gate),
-            held: true,
-            sent: Arc::clone(&sent),
-        });
-
-        {
-            let dropped = pin!(outbox.send(
-                "first",
-                zeromq::ZmqMessage::from(Bytes::from_static(b"first"))
-            ));
-            assert!(
-                poll!(dropped).is_pending(),
-                "the socket holds the first send"
-            );
-        }
-        gate.notify_one();
-        outbox
-            .send(
-                "second",
-                zeromq::ZmqMessage::from(Bytes::from_static(b"second")),
-            )
-            .await
-            .expect("the second send leaves");
-
-        assert_eq!(
-            *sent.lock().expect("not poisoned"),
-            [Bytes::from_static(b"first"), Bytes::from_static(b"second")],
+        assert!(
+            unsent.error.to_string().contains("no connected peer"),
+            "{}",
+            unsent.error
         );
+        let frames = unsent.frames.expect("the frames come back");
+        assert_eq!(frames.part_slice(0), Some(&b"{}"[..]));
+    }
+
+    /// A PUSH socket that dials an address no one listens on queues the message for that peer.
+    #[tokio::test]
+    async fn a_dialing_send_is_queued_for_the_peer() {
+        let socket = socket(&Context::current(), SocketType::Push, DEFAULT_READ_AHEAD);
+        socket
+            .connect("tcp://127.0.0.1:9")
+            .await
+            .expect("the socket dials");
+
+        send(
+            &socket,
+            Side::Connect,
+            "jobs",
+            Message::single(Bytes::from_static(b"{}")),
+        )
+        .await
+        .expect("the message is queued for the peer");
     }
 }

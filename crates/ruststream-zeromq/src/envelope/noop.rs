@@ -1,11 +1,9 @@
 //! [`NoOp`]: the payload alone, with no envelope at all.
 
-use std::collections::VecDeque;
-
 use bytes::Bytes;
 use ruststream::HeaderMap;
 
-use super::{Envelope, Opened, Pattern, SealError, decode_name};
+use super::{Envelope, Name, Opened, Pattern, ReceivedFrames, SealError};
 use crate::error::ZmqError;
 
 /// The payload alone: one frame, behind the name frame on the fan-out, where a SUB filters on it.
@@ -52,12 +50,12 @@ impl Envelope for NoOp {
 
     const CARRIES_HEADERS: bool = false;
 
-    fn open(&self, pattern: Pattern, mut frames: VecDeque<Bytes>) -> Result<Opened<()>, ZmqError> {
+    fn open(&self, pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
         let count = frames.len();
         match (pattern, frames.pop_front(), frames.pop_front()) {
-            (_, Some(payload), None) => Ok(Opened::new(String::new(), (), payload)),
+            (_, Some(payload), None) => Ok(Opened::new(Name::default(), (), payload)),
             (Pattern::PubSub, Some(name), Some(payload)) if frames.is_empty() => {
-                Ok(Opened::new(decode_name(&name)?, (), payload))
+                Ok(Opened::new(Name::new(name)?, (), payload))
             }
             (Pattern::PubSub, ..) => Err(ZmqError::Wire(format!(
                 "a message of {count} frames is not a payload behind its name frame"
@@ -165,7 +163,7 @@ mod tests {
     #[test]
     fn a_message_of_more_frames_than_the_layout_is_refused() {
         let three = || {
-            VecDeque::from([
+            ReceivedFrames::from(vec![
                 Bytes::from_static(b"orders"),
                 Bytes::new(),
                 Bytes::from_static(b"{}"),

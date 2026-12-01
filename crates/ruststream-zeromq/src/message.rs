@@ -4,10 +4,9 @@ use std::fmt;
 use std::future::{Future, ready};
 use std::sync::OnceLock;
 
-use bytes::Bytes;
 use ruststream::{AckError, HeaderMap, IncomingMessage, Settle, Str};
 
-use crate::envelope::{Envelope, Frames, Opened};
+use crate::envelope::{Envelope, Frame, Frames, Name, Opened};
 #[cfg(feature = "testing")]
 use crate::in_process::Release;
 use crate::rpc::{REPLY_TO_HEADER, reply_address};
@@ -23,8 +22,8 @@ use crate::rpc::{REPLY_TO_HEADER, reply_address};
 /// Delivery is at most once and there is no durability, so acknowledgement is reported as
 /// [`AckError::Unsupported`] rather than emulated.
 pub struct ZmqMessage<Env: Envelope = Frames> {
-    name: String,
-    payload: Bytes,
+    name: Name,
+    payload: Frame,
     head: Env::Head,
     headers: OnceLock<HeaderMap>,
     /// What the in-process transport hands the test harness back once this delivery is gone.
@@ -37,7 +36,7 @@ pub struct ZmqMessage<Env: Envelope = Frames> {
 // delivery channel and the batch buffer by value, so a field more is a copy more per message.
 #[cfg(not(feature = "testing"))]
 const _: () =
-    assert!(size_of::<ZmqMessage>() == size_of::<(String, Bytes, Bytes, OnceLock<HeaderMap>)>());
+    assert!(size_of::<ZmqMessage>() == size_of::<(Name, Frame, Frame, OnceLock<HeaderMap>)>());
 
 impl<Env: Envelope> fmt::Debug for ZmqMessage<Env> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -73,7 +72,7 @@ impl<Env: Envelope> ZmqMessage<Env> {
     /// `ZeroMQ` peer sends as its payload alone.
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_str()
     }
 
     /// The headers, read out of the envelope on the first call and kept; `stamp` adds what the
@@ -161,7 +160,7 @@ impl<Env: Envelope> Settle for ZmqMessage<Env> {
 /// ```
 pub struct ZmqRequest<Env: Envelope = Frames> {
     message: ZmqMessage<Env>,
-    peer: Bytes,
+    peer: Frame,
 }
 
 impl<Env: Envelope> fmt::Debug for ZmqRequest<Env> {
@@ -175,7 +174,7 @@ impl<Env: Envelope> fmt::Debug for ZmqRequest<Env> {
 
 impl<Env: Envelope> ZmqRequest<Env> {
     /// The request in `message`, sent by the DEALER whose identity is `peer`.
-    pub(crate) const fn new(message: ZmqMessage<Env>, peer: Bytes) -> Self {
+    pub(crate) const fn new(message: ZmqMessage<Env>, peer: Frame) -> Self {
         Self { message, peer }
     }
 
@@ -219,15 +218,20 @@ impl<Env: Envelope> Settle for ZmqRequest<Env> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
     use std::ptr;
 
+    use bytes::Bytes;
+
     use super::*;
-    use crate::envelope::Pattern;
+    use crate::envelope::{Pattern, ReceivedFrames};
 
     fn delivery(frames: &[&'static [u8]]) -> ZmqMessage {
-        let frames: VecDeque<Bytes> = frames.iter().copied().map(Bytes::from_static).collect();
-        ZmqMessage::new(Frames.open(Pattern::PushPull, frames).expect("opens"))
+        let frames: Vec<Bytes> = frames.iter().copied().map(Bytes::from_static).collect();
+        ZmqMessage::new(
+            Frames
+                .open(Pattern::PushPull, ReceivedFrames::from(frames))
+                .expect("opens"),
+        )
     }
 
     /// The payload is the frame it arrived in, located without reading the header frame: a
@@ -266,11 +270,11 @@ mod tests {
         let peer = Bytes::from_static(&[0xde, 0xad]);
         let request = ZmqRequest::new(
             ZmqMessage::<Frames>::new(Opened::new(
-                "greeter",
-                Bytes::from_static(b"x-tenant: acme"),
-                Bytes::from_static(b"{}"),
+                Name::new(Frame::from(&b"greeter"[..])).expect("UTF-8"),
+                Frame::from(&b"x-tenant: acme"[..]),
+                Frame::from(&b"{}"[..]),
             )),
-            peer.clone(),
+            Frame::from(peer.clone()),
         );
         assert_eq!(request.payload(), b"{}");
         assert!(request.message.headers.get().is_none(), "parsed unread");

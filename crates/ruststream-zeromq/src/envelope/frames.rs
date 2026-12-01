@@ -21,12 +21,10 @@
 //! with no `:`, is logged against the message and reads as no headers. Blank lines are skipped,
 //! so a peer that ends the frame with a newline interoperates.
 
-use std::collections::VecDeque;
-
 use bytes::Bytes;
 use ruststream::HeaderMap;
 
-use super::{Envelope, Opened, Pattern, SealError, decode_name};
+use super::{Envelope, Frame, Name, Opened, Pattern, ReceivedFrames, SealError};
 use crate::error::ZmqError;
 
 /// The three-frame layout, name, headers and payload: the default of every broker, and the one
@@ -70,23 +68,25 @@ pub struct Frames;
 
 impl Envelope for Frames {
     /// The header frame as it was received; empty when the message had none.
-    type Head = Bytes;
+    type Head = Frame;
 
     const NAME: &'static str = "frames";
 
     fn open(
         &self,
         _pattern: Pattern,
-        mut frames: VecDeque<Bytes>,
-    ) -> Result<Opened<Bytes>, ZmqError> {
+        mut frames: ReceivedFrames,
+    ) -> Result<Opened<Frame>, ZmqError> {
         let count = frames.len();
         match (frames.pop_front(), frames.pop_front(), frames.pop_front()) {
-            (Some(payload), None, None) => Ok(Opened::new(String::new(), Bytes::new(), payload)),
+            (Some(payload), None, None) => {
+                Ok(Opened::new(Name::default(), Frame::default(), payload))
+            }
             (Some(name), Some(payload), None) => {
-                Ok(Opened::new(decode_name(&name)?, Bytes::new(), payload))
+                Ok(Opened::new(Name::new(name)?, Frame::default(), payload))
             }
             (Some(name), Some(headers), Some(payload)) if frames.is_empty() => {
-                Ok(Opened::new(decode_name(&name)?, headers, payload))
+                Ok(Opened::new(Name::new(name)?, headers, payload))
             }
             _ => Err(ZmqError::Wire(format!(
                 "a message of {count} frames does not follow the layout of one to three frames \
@@ -95,8 +95,8 @@ impl Envelope for Frames {
         }
     }
 
-    fn headers(head: &Bytes) -> Result<HeaderMap, ZmqError> {
-        decode_headers(head)
+    fn headers(head: &Frame) -> Result<HeaderMap, ZmqError> {
+        decode_headers(&head.to_bytes())
     }
 
     fn seal(
@@ -220,7 +220,11 @@ mod tests {
 
     fn opened(frames: Vec<Bytes>) -> Result<(String, HeaderMap, Bytes), ZmqError> {
         let opened = Frames.open(Pattern::PushPull, frames.into())?;
-        Ok((opened.name, Frames::headers(&opened.head)?, opened.payload))
+        Ok((
+            opened.name.as_str().to_owned(),
+            Frames::headers(&opened.head)?,
+            opened.payload.into_bytes(),
+        ))
     }
 
     /// The frame is made of the buffer the publish wrote, not of a copy of it: this crate takes
@@ -237,12 +241,13 @@ mod tests {
         );
     }
 
-    /// A header value is a slice of the frame it arrived in, so reading the headers copies no
-    /// value.
+    /// A header value is a slice of the frame it arrived in, so reading the headers of a frame
+    /// held in a buffer copies no value.
     #[test]
     fn a_header_value_is_a_slice_of_the_frame() {
-        let frame = Bytes::from_static(b"x-tenant: acme");
-        let headers = Frames::headers(&frame).expect("reads");
+        let text = format!("x-tenant: acme\nx-note: {}", "n".repeat(80));
+        let frame = Bytes::from(text);
+        let headers = Frames::headers(&Frame::from(frame.clone())).expect("reads");
         let value = headers.get_shared("x-tenant").expect("the header");
         assert_eq!(value, "acme");
         assert_eq!(
@@ -392,15 +397,18 @@ mod tests {
     /// missing separator in the log.
     #[test]
     fn a_header_line_without_a_separator_is_refused() {
-        let err = Frames::headers(&Bytes::from_static(b"content-type application/json"))
-            .expect_err("a line with no ':' is malformed");
+        let err = Frames::headers(&Frame::from(Bytes::from_static(
+            b"content-type application/json",
+        )))
+        .expect_err("a line with no ':' is malformed");
         assert!(err.to_string().contains("content-type application/json"));
     }
 
     /// A hand-written peer that joins its lines with a trailing newline is not malformed.
     #[test]
     fn blank_header_lines_are_skipped() {
-        let headers = Frames::headers(&Bytes::from_static(b"x-tenant: acme\n")).expect("reads");
+        let headers =
+            Frames::headers(&Frame::from(Bytes::from_static(b"x-tenant: acme\n"))).expect("reads");
         assert_eq!(headers.get_str("x-tenant"), Some("acme"));
     }
 }

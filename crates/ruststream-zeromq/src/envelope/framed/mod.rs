@@ -7,14 +7,13 @@ mod headers;
 #[cfg(feature = "json")]
 mod json;
 
-use std::collections::VecDeque;
 use std::str;
 
 use bytes::Bytes;
 use ruststream::HeaderMap;
 use ruststream::codec::Codec;
 
-use super::{Envelope, Opened, Pattern, SealError, decode_name};
+use super::{Envelope, Frame, Name, Opened, Pattern, ReceivedFrames, SealError};
 use crate::error::ZmqError;
 
 /// The name frame, then one frame holding a document of `DocumentCodec`: `headers`, a map of text
@@ -186,16 +185,17 @@ impl<DocumentCodec: FramedCodec> Envelope for Framed<DocumentCodec> {
     fn open(
         &self,
         _pattern: Pattern,
-        mut frames: VecDeque<Bytes>,
+        mut frames: ReceivedFrames,
     ) -> Result<Opened<Self::Head>, ZmqError> {
         let count = frames.len();
         match (frames.pop_front(), frames.pop_front()) {
-            (Some(payload), None) => Ok(Opened::new(String::new(), None, payload)),
+            (Some(payload), None) => Ok(Opened::new(Name::default(), None, payload)),
             (Some(name), Some(document)) if frames.is_empty() => {
-                let name = decode_name(&name)?;
+                let name = Name::new(name)?;
+                let document = document.into_bytes();
                 Ok(match self.codec.open_document(&document) {
-                    Some(payload) => Opened::new(name, Some(document), payload),
-                    None => Opened::new(name, None, document),
+                    Some(payload) => Opened::new(name, Some(document), Frame::from(payload)),
+                    None => Opened::new(name, None, Frame::from(document)),
                 })
             }
             _ => Err(ZmqError::Wire(format!(
@@ -280,7 +280,7 @@ mod tests {
                 sealed(&headers, b"\xff\x00binary").into(),
             )
             .expect("opens");
-        assert_eq!(opened.name, "orders");
+        assert_eq!(opened.name.as_str(), "orders");
         assert_eq!(opened.payload.as_ref(), b"\xff\x00binary");
         let read = Framed::<JsonCodec>::headers(&opened.head).expect("reads");
         assert_eq!(read.get_str("x-tenant"), Some("acme"));
@@ -298,7 +298,10 @@ mod tests {
             let opened = JSON
                 .open(
                     Pattern::PubSub,
-                    VecDeque::from([Bytes::from_static(b"orders"), Bytes::copy_from_slice(frame)]),
+                    ReceivedFrames::from(vec![
+                        Bytes::from_static(b"orders"),
+                        Bytes::copy_from_slice(frame),
+                    ]),
                 )
                 .expect("opens");
             assert_eq!(opened.payload.as_ref(), frame);
@@ -331,7 +334,7 @@ mod tests {
         let opened = JSON
             .open(
                 Pattern::PushPull,
-                VecDeque::from([Bytes::from_static(b"raw")]),
+                ReceivedFrames::from(vec![Bytes::from_static(b"raw")]),
             )
             .expect("opens");
         assert_eq!(
@@ -397,7 +400,7 @@ mod tests {
         let err = JSON
             .open(
                 Pattern::PushPull,
-                VecDeque::from([Bytes::new(), Bytes::new(), Bytes::new()]),
+                ReceivedFrames::from(vec![Bytes::new(), Bytes::new(), Bytes::new()]),
             )
             .expect_err("three frames are not the layout")
             .to_string();

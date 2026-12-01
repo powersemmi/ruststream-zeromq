@@ -77,6 +77,7 @@ use std::sync::atomic::Ordering;
 
 use futures::Stream;
 use futures::lock::Mutex;
+use omq_tokio::{Message, MessagePool, SocketType};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::{
@@ -86,26 +87,24 @@ use ruststream::{
     Subscriber, Take,
 };
 use tokio::sync::OnceCell;
-use zeromq::prelude::*;
-use zeromq::{PullSocket, PushSocket};
 
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
 use crate::common::{
-    BATCH_MAX_WAIT, DEFAULT_READ_AHEAD, DeliveryReceiver, DriverHandle, Lifecycle, Outbox,
-    OwnListener, Sender, SharedLifecycle, Unsent, WireSubscriber, delivery_channel,
-    dials_the_sender, release, returns_to_subscription,
+    BATCH_MAX_WAIT, DEFAULT_READ_AHEAD, DeliveryReceiver, FRAME_TABLE, Lifecycle, Outlet,
+    OwnListener, POOLED_TABLES, Sender, SharedLifecycle, Unsent, WireSubscriber, dials_the_sender,
+    returns_to_subscription, send,
 };
-use crate::endpoint::{Bind, Connect, Endpoint, EndpointRole, ZmqEndpoint};
-use crate::envelope::{self, Envelope, Enveloped, Frames, Pattern};
+use crate::endpoint::{Bind, Connect, Endpoint, EndpointRole, Side, ZmqEndpoint};
+use crate::envelope::{self, Envelope, Enveloped, Frames, Opens, Pattern};
 use crate::error::ZmqError;
 #[cfg(feature = "testing")]
 use crate::in_process::Pick;
 use crate::message::ZmqMessage;
 
-// A production publisher holds the outbox of the socket it attached and nothing beside it.
+// A production publisher holds the socket it attached and nothing beside it.
 #[cfg(not(feature = "testing"))]
-const _: () = assert!(size_of::<Sender<Outbox<PushSocket>>>() == size_of::<Outbox<PushSocket>>());
+const _: () = assert!(size_of::<Sender<Outlet>>() == size_of::<Outlet>());
 
 /// The PUSH/PULL queue: each message reaches one of the competing consumers.
 ///
@@ -459,55 +458,38 @@ impl<Role, Env: Envelope> ConnectedZmqQueue<Role, Env> {
             let slot = self.lifecycle.attach_in_process(name).await?;
             let envelope = self.envelope.clone();
             let (rx, registration) = bus.subscribe(name, move |message| {
-                envelope::read(&envelope, Pattern::PushPull, message.into_vecdeque())
+                envelope::read(&envelope, Pattern::PushPull, message)
             });
             return Ok(ZmqSubscriber::from_parts(
                 name.to_owned(),
-                DeliveryReceiver::InProcess(rx),
-                DriverHandle::InProcess(registration, slot),
+                DeliveryReceiver::InProcess {
+                    rx,
+                    registration,
+                    _slot: slot,
+                },
             ));
         }
         let lifecycle = Arc::clone(&self.lifecycle);
         let subscription = name.to_owned();
-        let (mut socket, slot) = self
+        let read_ahead = self.read_ahead;
+        let (socket, slot) = self
             .lifecycle
             .on_runtime(async move {
-                let mut socket = PullSocket::new();
-                let slot = lifecycle
-                    .attach_receiver(&mut socket, &subscription)
-                    .await?;
+                let socket = lifecycle.socket(SocketType::Pull, read_ahead);
+                let slot = lifecycle.attach_receiver(&socket, &subscription).await?;
                 Ok((socket, slot))
             })
             .await?;
-
-        let (tx, rx) = delivery_channel(self.read_ahead);
-        let envelope = self.envelope.clone();
-        let task = self.lifecycle.spawn(async move {
-            loop {
-                match socket.recv().await {
-                    Ok(message) => {
-                        let item =
-                            envelope::read(&envelope, Pattern::PushPull, message.into_vecdeque());
-                        if tx.send(item).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        if tx
-                            .send(Err(ZmqError::Receive(err.to_string())))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
         Ok(ZmqSubscriber::from_parts(
             name.to_owned(),
-            rx,
-            DriverHandle::Task(task, slot),
+            DeliveryReceiver::Socket {
+                socket,
+                reader: Opens {
+                    envelope: self.envelope.clone(),
+                    pattern: Pattern::PushPull,
+                },
+                _slot: slot,
+            },
         ))
     }
 }
@@ -593,7 +575,7 @@ impl<Env: Envelope> Subscribe for ConnectedZmqQueue<Connect, Env> {
 /// ```
 pub struct ZmqSubscriber<Env: Envelope = Frames> {
     name: String,
-    inner: BufferedSubscriber<WireSubscriber<ZmqMessage<Env>>>,
+    inner: BufferedSubscriber<WireSubscriber<Opens<Env>>>,
 }
 
 impl<Env: Envelope> fmt::Debug for ZmqSubscriber<Env> {
@@ -605,18 +587,10 @@ impl<Env: Envelope> fmt::Debug for ZmqSubscriber<Env> {
 }
 
 impl<Env: Envelope> ZmqSubscriber<Env> {
-    pub(crate) fn from_parts(
-        name: String,
-        rx: DeliveryReceiver<ZmqMessage<Env>>,
-        driver: DriverHandle,
-    ) -> Self {
+    pub(crate) fn from_parts(name: String, rx: DeliveryReceiver<Opens<Env>>) -> Self {
         Self {
             name,
-            inner: BufferedSubscriber::new(WireSubscriber {
-                rx,
-                _driver: driver,
-            })
-            .max_wait(BATCH_MAX_WAIT),
+            inner: BufferedSubscriber::new(WireSubscriber { rx }).max_wait(BATCH_MAX_WAIT),
         }
     }
 }
@@ -705,18 +679,19 @@ pub struct ZmqQueuePublisher<Env = Frames> {
     cell: Arc<OnceCell<SharedLifecycle>>,
     push: Arc<Mutex<Option<Attached>>>,
     envelope: Env,
+    /// The frame tables of the messages this publisher sends, reused once the client has
+    /// written them.
+    pool: MessagePool,
 }
 
 /// A PUSH socket, and the subscription of this service it reaches when it dialed one.
 pub(crate) struct Attached {
-    socket: Sender<Outbox<PushSocket>>,
+    socket: Sender<Outlet>,
     /// Set when a subscription of this service bound the endpoint and the socket dialed it: that
     /// subscription receives every message sent, so only its own name may be sent.
     local: Option<String>,
-    /// Set when the socket dialed a peer at the endpoint. The client does not dial a PUSH socket
-    /// again when that peer goes, so a failed send drops the socket and the next publish dials
-    /// anew.
-    dials: bool,
+    /// The side the socket takes, which decides how long a send waits for a peer.
+    side: Side,
 }
 
 impl Attached {
@@ -733,24 +708,24 @@ impl Attached {
                     local: local.is_some(),
                 },
                 local,
-                dials: false,
+                side: lifecycle.endpoint.side(),
             });
         }
         let attaching = Arc::clone(lifecycle);
-        let (socket, local) = lifecycle
+        let (outlet, local) = lifecycle
             .on_runtime(async move {
-                let mut socket = PushSocket::new();
-                let local = attaching
-                    .attach_sender(&mut socket)
-                    .await?
+                let socket = attaching.socket(SocketType::Push, DEFAULT_READ_AHEAD);
+                let attachment = attaching.attach_sender(&socket).await?;
+                let local = attachment
+                    .local
                     .map(|listener| listener.subscription.clone());
-                Ok((socket, local))
+                Ok((Outlet::new(socket, attachment.listening), local))
             })
             .await?;
         Ok(Self {
-            socket: Sender::Socket(Outbox::new(socket)),
+            socket: Sender::Socket(outlet),
             local,
-            dials: lifecycle.dials(),
+            side: lifecycle.endpoint.side(),
         })
     }
 
@@ -758,11 +733,7 @@ impl Attached {
     /// this service can bind it.
     pub(crate) async fn give_way(self) {
         match self.socket {
-            Sender::Socket(outbox) => {
-                if let Some(mut socket) = outbox.into_socket().await {
-                    release(&mut socket).await;
-                }
-            }
+            Sender::Socket(outlet) => outlet.release().await,
             #[cfg(feature = "testing")]
             Sender::InProcess { .. } => {}
         }
@@ -776,13 +747,13 @@ impl Attached {
         allow(clippy::unused_async, unused_variables)
     )]
     async fn send<Env: Envelope>(
-        &mut self,
+        &self,
         envelope: &Env,
         name: &str,
-        frames: zeromq::ZmqMessage,
+        frames: Message,
     ) -> Result<(), Unsent> {
-        match &mut self.socket {
-            Sender::Socket(outbox) => outbox.send(name, frames).await,
+        match &self.socket {
+            Sender::Socket(outlet) => send(&outlet.socket, self.side, name, frames).await,
             // The subscription that bound the endpoint takes whatever is pushed into it.
             #[cfg(feature = "testing")]
             Sender::InProcess { bus, local } => {
@@ -800,6 +771,7 @@ impl<Env: Envelope> ZmqQueuePublisher<Env> {
             cell: Arc::clone(cell),
             push: Arc::new(Mutex::new(None)),
             envelope,
+            pool: MessagePool::new(POOLED_TABLES, FRAME_TABLE),
         }
     }
 
@@ -883,7 +855,7 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
             }
             push = self.push.lock().await;
         }
-        let attached = push.as_mut().expect("the loop leaves an attached socket");
+        let attached = push.as_ref().expect("the loop leaves an attached socket");
         // Checked per message because the name is per message: a slot names it at the call site
         // and a transform may rewrite it per delivery, while whether a subscription of this
         // service holds the endpoint is deployment configuration read once one has bound. Nothing
@@ -904,16 +876,9 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
             name,
             None,
             (name, &headers, payload.freeze()),
+            &self.pool,
         )?;
-        let dials = attached.dials;
         let sent = attached.send(&self.envelope, name, frames).await;
-        // A send fails on a dialed socket when its peer is gone: the connection broke, or no
-        // peer is left. The client keeps the socket peerless for good, so it goes, and the next
-        // publish dials the address again and reaches the peer once it is back. Only the failure
-        // path pays for it.
-        if sent.is_err() && dials {
-            *push = None;
-        }
         sent.map_err(|unsent| {
             envelope::hand_back(&self.envelope, Pattern::PushPull, name, headers, unsent)
         })
