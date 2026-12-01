@@ -320,11 +320,9 @@ async fn a_single_frame_from_a_plain_pub_is_the_payload_its_prefix_matched() {
     // repeats the frame until one arrives.
     let mut received = None;
     for _ in 0..50 {
-        raw.send(Message::single(Bytes::from_static(
-            b"orders.eu 7",
-        )))
-        .await
-        .expect("raw send succeeds");
+        raw.send(Message::single(Bytes::from_static(b"orders.eu 7")))
+            .await
+            .expect("raw send succeeds");
         if let Ok(Some(next)) =
             tokio::time::timeout(Duration::from_millis(100), stream.next()).await
         {
@@ -361,11 +359,9 @@ async fn a_single_frame_request_from_a_plain_dealer_is_the_payload() {
     raw.connect(address.as_str())
         .await
         .expect("raw peer connects");
-    raw.send(Message::single(Bytes::from_static(
-        b"{\"amount\":3}",
-    )))
-    .await
-    .expect("raw send succeeds");
+    raw.send(Message::single(Bytes::from_static(b"{\"amount\":3}")))
+        .await
+        .expect("raw send succeeds");
 
     let mut stream = pin!(subscriber.stream());
     let message = tokio::time::timeout(RECV_TIMEOUT, stream.next())
@@ -444,7 +440,8 @@ fn ipc_endpoint(label: &str) -> (String, PathBuf) {
 /// than copied. The run also covers `ipc://`, the transport a same-host deployment uses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn competing_consumers_split_one_stream_and_never_duplicate_it() {
-    const JOBS: usize = 6;
+    /// The most jobs the test publishes before both consumers must have taken one.
+    const JOBS: usize = 500;
 
     let (address, path) = ipc_endpoint("competing");
     let producer = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
@@ -487,25 +484,26 @@ async fn competing_consumers_split_one_stream_and_never_duplicate_it() {
         .await
         .expect("the publishing task runs")
         .expect("the first job reaches the consumer that attached");
-    for id in 1..JOBS {
-        publisher
-            .publish(
-                OutgoingMessage::new("jobs", id.to_string().as_bytes()),
-                None,
-            )
-            .await
-            .expect("the job is published");
-    }
-
+    // The second consumer is still dialing while the first takes jobs, and round-robin reaches
+    // only the peers that are ready, so jobs go one at a time until both sides have taken one.
     let mut seen = Vec::new();
-    let mut from_left = 0usize;
-    while seen.len() < JOBS {
+    let mut sides = [0usize; 2];
+    for id in 0..JOBS {
+        if id > 0 {
+            publisher
+                .publish(
+                    OutgoingMessage::new("jobs", id.to_string().as_bytes()),
+                    None,
+                )
+                .await
+                .expect("the job is published");
+        }
         let (delivery, side) = tokio::time::timeout(RECV_TIMEOUT, async {
             let mut left_stream = pin!(left.stream());
             let mut right_stream = pin!(right.stream());
             tokio::select! {
-                next = left_stream.next() => (next, 1usize),
-                next = right_stream.next() => (next, 0usize),
+                next = left_stream.next() => (next, 0usize),
+                next = right_stream.next() => (next, 1usize),
             }
         })
         .await
@@ -513,17 +511,20 @@ async fn competing_consumers_split_one_stream_and_never_duplicate_it() {
         let delivery = delivery
             .expect("the stream is open")
             .expect("the delivery is well formed");
-        from_left += side;
+        sides[side] += 1;
         seen.push(String::from_utf8(delivery.payload().to_vec()).expect("the payload is text"));
+        if sides.iter().all(|&taken| taken > 0) {
+            break;
+        }
     }
 
-    seen.sort_unstable();
-    let expected: Vec<String> = (0..JOBS).map(|id| id.to_string()).collect();
+    let published = seen.len();
+    seen.sort_unstable_by_key(|id| id.parse::<usize>().expect("a job id"));
+    let expected: Vec<String> = (0..published).map(|id| id.to_string()).collect();
     assert_eq!(seen, expected, "every job must arrive exactly once");
     assert!(
-        from_left > 0 && from_left < JOBS,
-        "the stream must be split rather than handed to one consumer: {from_left} of {JOBS} \
-         went left",
+        sides.iter().all(|&taken| taken > 0),
+        "the stream must be split rather than handed to one consumer: {sides:?} of {published}",
     );
 
     producer.shutdown().await.expect("the producer shuts down");
