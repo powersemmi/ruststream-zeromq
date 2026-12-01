@@ -66,7 +66,6 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use futures::lock::Mutex;
 use omq_tokio::SocketType;
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
@@ -80,8 +79,8 @@ use tokio::sync::OnceCell;
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
 use crate::common::{
-    DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Outlet, OwnListener, PEER_WINDOW, SendTarget,
-    Sender, SharedLifecycle, attach_to, dials_the_sender, send,
+    Attached, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Outlet, OwnListener, PEER_WINDOW,
+    PublisherSlot, Sender, SharedLifecycle, attach_to, dials_the_sender, send,
 };
 use crate::endpoint::{Bind, Connect, Endpoint, EndpointRole, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frames, Opens, Pattern};
@@ -516,16 +515,13 @@ impl<Env: Envelope> Subscribe for ConnectedZmqFanout<Connect, Env> {
 ///
 /// A publisher that sends before any subscription of its service binds the endpoint listens on
 /// the endpoint itself, for peers to dial. When a subscription of the same broker binds the
-/// endpoint later, the publisher gives the endpoint up first, and its next publish dials that
-/// subscription.
+/// endpoint later, the publisher gives the endpoint up first, and then dials that subscription
+/// with the same socket and waits for its filter.
 #[derive(Clone)]
 pub struct ZmqFanoutPublisher<Env = Frames> {
     cell: Arc<OnceCell<SharedLifecycle>>,
     envelope: Env,
-    // The slot guard is the `futures` mutex rather than tokio's: it orders a publish against an
-    // attach and against a subscription that takes the endpoint back, and this one's uncontended
-    // lock and unlock are a pair of atomics where tokio's semaphore also takes its waiter list.
-    socket: Arc<Mutex<Option<Sender<Outlet>>>>,
+    socket: PublisherSlot,
 }
 
 impl<Env: Envelope> ZmqFanoutPublisher<Env> {
@@ -533,7 +529,7 @@ impl<Env: Envelope> ZmqFanoutPublisher<Env> {
         Self {
             cell: Arc::clone(cell),
             envelope,
-            socket: Arc::new(Mutex::new(None)),
+            socket: PublisherSlot::default(),
         }
     }
 
@@ -544,14 +540,15 @@ impl<Env: Envelope> ZmqFanoutPublisher<Env> {
         // Attaches run one at a time under this lock, so the slot found empty stays empty until
         // the socket is installed, without holding the slot across the attach.
         let _attaching = lifecycle.attaching().await;
-        if self.socket.lock().await.is_some() {
+        if self.socket.initialized() {
             return Ok(());
         }
-        let (sender, local) = attach(lifecycle).await?;
-        if lifecycle.listens_here(local) {
-            lifecycle.listens_alongside(OwnListener::Fanout(Arc::downgrade(&self.socket)));
+        let attached = attach(lifecycle).await?;
+        let listens = lifecycle.listens_here(attached.local.get().is_some());
+        let _ = self.socket.set(attached);
+        if listens {
+            lifecycle.listens_alongside(OwnListener(Arc::downgrade(&self.socket)));
         }
-        *self.socket.lock().await = Some(sender);
         Ok(())
     }
 }
@@ -605,16 +602,15 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
             let refused = dials_the_sender(msg.name(), subscription, "PUB", "fan-out");
             return Err(PublishMessageError::with_message(refused, msg));
         }
-        let mut guard = self.socket.lock().await;
-        // A loop, because a subscription of this service that binds the endpoint may take back a
-        // socket that listened there between the attach and this lock; the next attach dials it.
-        while guard.is_none() {
-            drop(guard);
+        // Attached once and never replaced: a publish reads the socket without a lock.
+        let attached = if let Some(attached) = self.socket.get() {
+            attached
+        } else {
             if let Err(refused) = self.attach(lifecycle).await {
                 return Err(PublishMessageError::with_message(refused, msg));
             }
-            guard = self.socket.lock().await;
-        }
+            self.socket.get().expect("the attach installs the socket")
+        };
         // Framed only once every refusal is behind it: the frames take the payload, and a refusal
         // before them hands the message back whole.
         let (name, payload, headers) = msg.into_parts();
@@ -625,17 +621,17 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
             None,
             (name, &headers, payload.freeze()),
         )?;
-        match guard.as_ref().expect("the loop leaves an attached socket") {
+        match &attached.socket {
             // A PUB socket takes a message no subscriber matches and drops it, as the pattern
             // drops it, so a send waits only for a slow matching subscriber.
-            Sender::Socket(outlet) => send(&outlet.socket, lifecycle.endpoint.side(), name, frames)
+            Sender::Socket(outlet) => send(&outlet.socket, attached.side, name, frames)
                 .await
                 .map_err(|unsent| {
                     envelope::hand_back(&self.envelope, Pattern::PubSub, name, headers, unsent)
                 }),
             #[cfg(feature = "testing")]
-            Sender::InProcess { bus, local } => {
-                let pick = if *local {
+            Sender::InProcess(bus) => {
+                let pick = if attached.local.get().is_some() {
                     Pick::FirstFrame
                 } else {
                     Pick::Nobody
@@ -654,16 +650,18 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
 /// subscription's filter: a PUB socket drops a message until the filter of the peer it dialed has
 /// arrived, and on the loopback that peer is the subscription a retry copy is published to. The
 /// wait is paid once per publisher, at the attach.
-async fn attach(lifecycle: &SharedLifecycle) -> Result<(Sender<Outlet>, bool), ZmqError> {
+async fn attach(lifecycle: &SharedLifecycle) -> Result<Attached, ZmqError> {
+    let side = lifecycle.endpoint.side();
     #[cfg(feature = "testing")]
     if let Some(bus) = lifecycle.in_process_bus() {
-        let local = lifecycle.local_listener().is_some();
-        return Ok((
-            Sender::InProcess {
-                bus: Arc::clone(bus),
-                local,
-            },
+        let local = lifecycle
+            .local_listener()
+            .map(|listener| listener.subscription.clone());
+        return Ok(Attached::new(
+            Sender::InProcess(Arc::clone(bus)),
             local,
+            side,
+            true,
         ));
     }
     let attaching = Arc::clone(lifecycle);
@@ -672,9 +670,8 @@ async fn attach(lifecycle: &SharedLifecycle) -> Result<(Sender<Outlet>, bool), Z
             let socket = attaching.socket(SocketType::Pub, DEFAULT_READ_AHEAD);
             let target = attaching.send_target();
             let address = target.address().to_owned();
-            let loopback = matches!(target, SendTarget::Local(_));
             let attachment = attach_to(&socket, target).await?;
-            if loopback {
+            if attachment.local.is_some() {
                 socket
                     .wait_subscribed(1, PEER_WINDOW)
                     .await
@@ -683,10 +680,18 @@ async fn attach(lifecycle: &SharedLifecycle) -> Result<(Sender<Outlet>, bool), Z
                         source: box_err(err),
                     })?;
             }
-            Ok((Outlet::new(socket, attachment.listening), loopback))
+            let local = attachment
+                .local
+                .map(|listener| listener.subscription.clone());
+            Ok((Outlet::new(socket, attachment.listening), local))
         })
         .await?;
-    Ok((Sender::Socket(outlet.0), outlet.1))
+    Ok(Attached::new(
+        Sender::Socket(outlet.0),
+        outlet.1,
+        side,
+        true,
+    ))
 }
 
 /// The publish policy for [`ZmqFanoutPublisher`].

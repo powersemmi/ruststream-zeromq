@@ -76,7 +76,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use futures::Stream;
-use futures::lock::Mutex;
 use omq_tokio::{Message, SocketType};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
@@ -91,10 +90,11 @@ use tokio::sync::OnceCell;
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
 use crate::common::{
-    BATCH_MAX_WAIT, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Outlet, OwnListener, Sender,
-    SharedLifecycle, Unsent, WireSubscriber, dials_the_sender, returns_to_subscription, send,
+    Attached, BATCH_MAX_WAIT, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Outlet, OwnListener,
+    PublisherSlot, Sender, SharedLifecycle, Unsent, WireSubscriber, dials_the_sender,
+    returns_to_subscription, send,
 };
-use crate::endpoint::{Bind, Connect, Endpoint, EndpointRole, Side, ZmqEndpoint};
+use crate::endpoint::{Bind, Connect, Endpoint, EndpointRole, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frames, Opens, Pattern};
 use crate::error::ZmqError;
 #[cfg(feature = "testing")]
@@ -633,7 +633,7 @@ impl<Env: Envelope> BatchSubscriber for ZmqSubscriber<Env> {
 /// A publisher that sends before any subscription of its service binds the endpoint listens on
 /// the endpoint itself, for peers to dial. When a subscription of the same broker binds the
 /// endpoint later, the publisher gives the endpoint up first, on a fixed port and on port zero
-/// alike, and its next publish dials that subscription.
+/// alike, and then dials that subscription with the same socket, so a publish never waits on it.
 ///
 /// # Examples
 ///
@@ -676,87 +676,64 @@ impl<Env: Envelope> BatchSubscriber for ZmqSubscriber<Env> {
 #[derive(Clone)]
 pub struct ZmqQueuePublisher<Env = Frames> {
     cell: Arc<OnceCell<SharedLifecycle>>,
-    push: Arc<Mutex<Option<Attached>>>,
+    push: PublisherSlot,
     envelope: Env,
 }
 
-/// A PUSH socket, and the subscription of this service it reaches when it dialed one.
-pub(crate) struct Attached {
-    socket: Sender<Outlet>,
-    /// Set when a subscription of this service bound the endpoint and the socket dialed it: that
-    /// subscription receives every message sent, so only its own name may be sent.
-    local: Option<String>,
-    /// The side the socket takes, which decides how long a send waits for a peer.
-    side: Side,
+/// Attaches a PUSH socket per the endpoint's side, or its in-process counterpart.
+async fn attach(lifecycle: &SharedLifecycle) -> Result<Attached, ZmqError> {
+    let side = lifecycle.endpoint.side();
+    #[cfg(feature = "testing")]
+    if let Some(bus) = lifecycle.in_process_bus() {
+        let local = lifecycle
+            .local_listener()
+            .map(|listener| listener.subscription.clone());
+        return Ok(Attached::new(
+            Sender::InProcess(Arc::clone(bus)),
+            local,
+            side,
+            false,
+        ));
+    }
+    let attaching = Arc::clone(lifecycle);
+    let (outlet, local) = lifecycle
+        .on_runtime(async move {
+            let socket = attaching.socket(SocketType::Push, DEFAULT_READ_AHEAD);
+            let attachment = attaching.attach_sender(&socket).await?;
+            let local = attachment
+                .local
+                .map(|listener| listener.subscription.clone());
+            Ok((Outlet::new(socket, attachment.listening), local))
+        })
+        .await?;
+    Ok(Attached::new(Sender::Socket(outlet), local, side, false))
 }
 
-impl Attached {
-    /// Attaches a PUSH socket per the endpoint's side, or its in-process counterpart.
-    async fn attach(lifecycle: &SharedLifecycle) -> Result<Self, ZmqError> {
+/// Sends `frames`, written through `envelope`, which the in-process transport reads them back
+/// with for its log.
+// The envelope is read only in process.
+#[cfg_attr(
+    not(feature = "testing"),
+    allow(clippy::unused_async, unused_variables)
+)]
+async fn send_through<Env: Envelope>(
+    attached: &Attached,
+    envelope: &Env,
+    name: &str,
+    frames: Message,
+) -> Result<(), Unsent> {
+    match &attached.socket {
+        Sender::Socket(outlet) => send(&outlet.socket, attached.side, name, frames).await,
+        // The subscription that bound the endpoint takes whatever is pushed into it.
         #[cfg(feature = "testing")]
-        if let Some(bus) = lifecycle.in_process_bus() {
-            let local = lifecycle
-                .local_listener()
-                .map(|listener| listener.subscription.clone());
-            return Ok(Self {
-                socket: Sender::InProcess {
-                    bus: Arc::clone(bus),
-                    local: local.is_some(),
-                },
-                local,
-                side: lifecycle.endpoint.side(),
-            });
-        }
-        let attaching = Arc::clone(lifecycle);
-        let (outlet, local) = lifecycle
-            .on_runtime(async move {
-                let socket = attaching.socket(SocketType::Push, DEFAULT_READ_AHEAD);
-                let attachment = attaching.attach_sender(&socket).await?;
-                let local = attachment
-                    .local
-                    .map(|listener| listener.subscription.clone());
-                Ok((Outlet::new(socket, attachment.listening), local))
-            })
-            .await?;
-        Ok(Self {
-            socket: Sender::Socket(outlet),
-            local,
-            side: lifecycle.endpoint.side(),
-        })
-    }
-
-    /// Closes the listener of a socket that listens on the endpoint itself, so a subscription of
-    /// this service can bind it.
-    pub(crate) async fn give_way(self) {
-        match self.socket {
-            Sender::Socket(outlet) => outlet.release().await,
-            #[cfg(feature = "testing")]
-            Sender::InProcess { .. } => {}
-        }
-    }
-
-    /// Sends `frames`, written through `envelope`, which the in-process transport reads them
-    /// back with for its log.
-    // The envelope is read only in process.
-    #[cfg_attr(
-        not(feature = "testing"),
-        allow(clippy::unused_async, unused_variables)
-    )]
-    async fn send<Env: Envelope>(
-        &self,
-        envelope: &Env,
-        name: &str,
-        frames: Message,
-    ) -> Result<(), Unsent> {
-        match &self.socket {
-            Sender::Socket(outlet) => send(&outlet.socket, self.side, name, frames).await,
-            // The subscription that bound the endpoint takes whatever is pushed into it.
-            #[cfg(feature = "testing")]
-            Sender::InProcess { bus, local } => {
-                let pick = if *local { Pick::All } else { Pick::Nobody };
-                bus.send((envelope, Pattern::PushPull), name, frames, None, pick);
-                Ok(())
-            }
+        Sender::InProcess(bus) => {
+            let pick = if attached.local.get().is_some() {
+                Pick::All
+            } else {
+                Pick::Nobody
+            };
+            bus.send((envelope, Pattern::PushPull), name, frames, None, pick);
+            Ok(())
         }
     }
 }
@@ -765,7 +742,7 @@ impl<Env: Envelope> ZmqQueuePublisher<Env> {
     fn new(cell: &Arc<OnceCell<SharedLifecycle>>, envelope: Env) -> Self {
         Self {
             cell: Arc::clone(cell),
-            push: Arc::new(Mutex::new(None)),
+            push: PublisherSlot::default(),
             envelope,
         }
     }
@@ -777,14 +754,15 @@ impl<Env: Envelope> ZmqQueuePublisher<Env> {
         // Attaches run one at a time under this lock, so the slot found empty stays empty until
         // the socket is installed, without holding the slot across the attach.
         let _attaching = lifecycle.attaching().await;
-        if self.push.lock().await.is_some() {
+        if self.push.initialized() {
             return Ok(());
         }
-        let attached = Attached::attach(lifecycle).await?;
-        if lifecycle.listens_here(attached.local.is_some()) {
-            lifecycle.listens_alongside(OwnListener::Queue(Arc::downgrade(&self.push)));
+        let attached = attach(lifecycle).await?;
+        let listens = lifecycle.listens_here(attached.local.get().is_some());
+        let _ = self.push.set(attached);
+        if listens {
+            lifecycle.listens_alongside(OwnListener(Arc::downgrade(&self.push)));
         }
-        *self.push.lock().await = Some(attached);
         Ok(())
     }
 }
@@ -812,9 +790,6 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
     ///
     /// Cancel-safe. The socket takes a message whole or not at all, so a publish dropped while the
     /// peer applies back-pressure sends nothing and leaves the publisher as it was.
-    // The slot guard intentionally spans the lazy attach and the send, so a subscription that
-    // takes the endpoint back waits for the send in flight.
-    #[allow(clippy::significant_drop_tightening)]
     async fn publish<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
@@ -838,23 +813,21 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
             let refused = dials_the_sender(msg.name(), subscription, "PUSH", "queue");
             return Err(PublishMessageError::with_message(refused, msg));
         }
-        let mut push = self.push.lock().await;
-        // A loop, because a subscription of this service that binds the endpoint may take back a
-        // socket that listened there between the attach and this lock; the next attach dials it.
-        while push.is_none() {
-            drop(push);
+        // Attached once and never replaced: a publish reads the socket without a lock.
+        let attached = if let Some(attached) = self.push.get() {
+            attached
+        } else {
             if let Err(refused) = self.attach(lifecycle).await {
                 return Err(PublishMessageError::with_message(refused, msg));
             }
-            push = self.push.lock().await;
-        }
-        let attached = push.as_ref().expect("the loop leaves an attached socket");
+            self.push.get().expect("the attach installs the socket")
+        };
         // Checked per message because the name is per message: a slot names it at the call site
         // and a transform may rewrite it per delivery, while whether a subscription of this
         // service holds the endpoint is deployment configuration read once one has bound. Nothing
         // before the first publish sees both. A socket that dials out or listens carries no name
         // and skips it.
-        if let Some(subscription) = attached.local.as_deref()
+        if let Some(subscription) = attached.local.get().map(String::as_str)
             && subscription != msg.name()
         {
             let refused = returns_to_subscription(msg.name(), subscription);
@@ -870,7 +843,7 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
             None,
             (name, &headers, payload.freeze()),
         )?;
-        let sent = attached.send(&self.envelope, name, frames).await;
+        let sent = send_through(attached, &self.envelope, name, frames).await;
         sent.map_err(|unsent| {
             envelope::hand_back(&self.envelope, Pattern::PushPull, name, headers, unsent)
         })

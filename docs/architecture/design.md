@@ -22,7 +22,7 @@ export const words = {
   "wire": ["Frame layout", "name, headers, payload"],
   "client": "omq.rs client",
   "receiving": ["PULL, SUB, ROUTER"],
-  "sending": ["PUSH, PUB, XPUB,", "ROUTER, DEALER"],
+  "sending": ["PUSH, PUB,", "ROUTER, DEALER"],
   "peers": ["Peers: other processes, any language,", "no server between them"],
   "testing": ["Under the testing feature, an in-process transport", "can take the place of the sockets"],
   "mounted": "mounted",
@@ -57,8 +57,7 @@ up to `read_ahead` messages per peer for it, as [Backpressure](backpressure.md) 
 publisher has a socket of its own: on the bind side it attaches at startup, so peers that dial it
 connect before the first message, and a dialing publisher attaches on its first publish. A publisher on an endpoint this
 service binds for one of its subscriptions dials that subscription's listener. On the fan-out it
-is an XPUB that waits for the subscription's filter once, at the attach, so its first message is
-not dropped.
+waits for the subscription's filter once, at the attach, so its first message is not dropped.
 
 Every socket attaches, and every task runs, on the runtime the broker connected on, whichever
 runtime asked. A handler on a thread of its own can publish, and the socket it attaches outlives

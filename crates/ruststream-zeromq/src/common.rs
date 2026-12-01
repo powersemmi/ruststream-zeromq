@@ -6,10 +6,9 @@ use std::mem;
 use std::num::NonZeroUsize;
 use std::panic;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use futures::lock::Mutex;
 use futures::{Stream, StreamExt};
 use omq_tokio::{
     Context, Endpoint as WireEndpoint, Message, Options, Socket, SocketType, TrySendError,
@@ -22,7 +21,6 @@ use crate::endpoint::{Endpoint, Side};
 use crate::error::{ZmqError, box_err};
 #[cfg(feature = "testing")]
 use crate::in_process::{Bus, Deliveries, Registration};
-use crate::queue::Attached as QueueAttached;
 
 /// How long a publish on the bind side waits for a peer to attach before it fails, and how long
 /// a fan-out publisher that dials a subscription of this service waits for its filter.
@@ -87,7 +85,7 @@ pub(crate) struct Lifecycle {
     binding: tokio::sync::Mutex<()>,
     /// The publishers of this service that listen on the endpoint themselves, because no
     /// subscription held it when they attached. A subscription that binds the endpoint later
-    /// makes them give it up first, so their next publish dials that subscription.
+    /// makes them give it up first and then dial that subscription with the same socket.
     listening: StdMutex<Vec<OwnListener>>,
     /// The first subscription of this service that dialed the endpoint. The peer it reads from is
     /// the sending end of the pattern, which takes nothing, so a publisher of the same broker has
@@ -304,19 +302,35 @@ impl Lifecycle {
         // A publisher that attached while the endpoint was free listens on it itself: on a fixed
         // port the bind below would find the address taken, and on port zero the publisher would
         // keep sending to its own listener, which nothing reads.
-        let listening = mem::take(
+        // Such a publisher gives up its listener and dials the subscription once it has bound;
+        // its socket stays the one it publishes through, so a publish never waits for this.
+        let listening: Vec<_> = mem::take(
             &mut *self
                 .listening
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
-        );
-        for publisher in listening {
-            publisher.give_way().await;
+        )
+        .into_iter()
+        .filter_map(|publisher| publisher.0.upgrade())
+        .collect();
+        for slot in &listening {
+            if let Some(outlet) = slot.get().and_then(|attached| attached.socket.socket()) {
+                outlet.unlisten().await;
+            }
         }
+        // A bind that fails after the publishers gave the endpoint up leaves them dialing nothing:
+        // only another process taking the address in between gets here, and the subscription is
+        // refused with the reason.
+        let address = bind().await?;
         let listener = Arc::new(Listener {
-            address: bind().await?,
+            address,
             subscription: subscription.to_owned(),
         });
+        for slot in &listening {
+            if let Some(attached) = slot.get() {
+                attached.rejoin(&listener).await;
+            }
+        }
         *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&listener));
         Ok(BoundSlot {
             slot: Arc::clone(&self.listener),
@@ -432,72 +446,112 @@ pub(crate) async fn attach_to(
 #[derive(Debug)]
 pub(crate) struct Outlet {
     pub(crate) socket: Socket,
-    listening: Option<WireEndpoint>,
+    /// Read and written only when a subscription of this service takes the endpoint over.
+    listening: StdMutex<Option<WireEndpoint>>,
 }
 
 impl Outlet {
     pub(crate) const fn new(socket: Socket, listening: Option<WireEndpoint>) -> Self {
-        Self { socket, listening }
+        Self {
+            socket,
+            listening: StdMutex::new(listening),
+        }
     }
 
-    /// Closes the socket and the listener it holds, and waits until the listener has let its
-    /// address go, so a subscription can bind it next.
-    pub(crate) async fn release(self) {
-        if let Some(listening) = self.listening
+    /// Closes the listener the socket holds and waits until it has let its address go, so a
+    /// subscription can bind it next. The socket stays open, with what it queued.
+    async fn unlisten(&self) {
+        let listening = self
+            .listening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(listening) = listening
             && let Err(err) = self.socket.unbind(listening).await
         {
             tracing::warn!(error = %err, "a publisher's listener did not close cleanly");
         }
-        if let Err(err) = self.socket.close().await {
-            tracing::warn!(error = %err, "a publisher's socket did not close cleanly");
+    }
+}
+
+/// A publisher's socket, set once when it attaches and never replaced, so a publish reads it
+/// without taking a lock.
+pub(crate) struct Attached {
+    pub(crate) socket: Sender<Outlet>,
+    /// The subscription of this service the socket dials, once it dials one: set at the attach,
+    /// or when a subscription of this service takes over the endpoint the socket listened on.
+    pub(crate) local: OnceLock<String>,
+    /// The side the socket takes, which decides how long a send waits for a peer.
+    pub(crate) side: Side,
+    /// Whether the socket is a PUB, which drops a message until a new peer's filter arrives.
+    filters: bool,
+}
+
+impl Attached {
+    pub(crate) fn new(
+        socket: Sender<Outlet>,
+        local: Option<String>,
+        side: Side,
+        filters: bool,
+    ) -> Self {
+        let cell = OnceLock::new();
+        if let Some(local) = local {
+            let _ = cell.set(local);
         }
+        Self {
+            socket,
+            local: cell,
+            side,
+            filters,
+        }
+    }
+
+    /// Dials `listener`, the subscription that took the endpoint over, and from then on reaches
+    /// that subscription. A PUB waits for the subscription's filter, as at an attach.
+    async fn rejoin(&self, listener: &Listener) {
+        if let Some(outlet) = self.socket.socket() {
+            let before = outlet
+                .socket
+                .wait_subscribed(0, PEER_WINDOW)
+                .await
+                .unwrap_or(0);
+            if let Err(err) = outlet.socket.connect(listener.address.as_str()).await {
+                tracing::warn!(
+                    endpoint = %listener.address,
+                    error = %err,
+                    "a publisher could not dial the subscription that took over its endpoint"
+                );
+                return;
+            }
+            if self.filters
+                && let Err(err) = outlet.socket.wait_subscribed(before + 1, PEER_WINDOW).await
+            {
+                tracing::warn!(
+                    endpoint = %listener.address,
+                    error = %err,
+                    "the subscription that took over a publisher's endpoint sent no filter"
+                );
+            }
+        }
+        let _ = self.local.set(listener.subscription.clone());
     }
 }
 
 /// A publisher slot of this service whose socket listens on the endpoint itself.
-pub(crate) enum OwnListener {
-    Queue(Weak<Mutex<Option<QueueAttached>>>),
-    Fanout(Weak<Mutex<Option<Sender<Outlet>>>>),
-}
+pub(crate) type PublisherSlot = Arc<OnceCell<Attached>>;
+
+/// A publisher of this service whose socket listens on the endpoint itself.
+pub(crate) struct OwnListener(pub(crate) Weak<OnceCell<Attached>>);
 
 impl fmt::Debug for OwnListener {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Queue(_) => "OwnListener::Queue",
-            Self::Fanout(_) => "OwnListener::Fanout",
-        })
+        f.write_str("OwnListener")
     }
 }
 
 impl OwnListener {
     fn is_alive(&self) -> bool {
-        match self {
-            Self::Queue(slot) => slot.strong_count() > 0,
-            Self::Fanout(slot) => slot.strong_count() > 0,
-        }
-    }
-
-    /// Closes the publisher's listener and empties its slot, so its next publish attaches again,
-    /// to the subscription about to bind. Waits for a send in flight on it to finish first.
-    async fn give_way(self) {
-        match self {
-            Self::Queue(slot) => {
-                if let Some(slot) = slot.upgrade() {
-                    let attached = slot.lock().await.take();
-                    if let Some(attached) = attached {
-                        attached.give_way().await;
-                    }
-                }
-            }
-            Self::Fanout(slot) => {
-                if let Some(slot) = slot.upgrade() {
-                    let sender = slot.lock().await.take();
-                    if let Some(Sender::Socket(outlet)) = sender {
-                        outlet.release().await;
-                    }
-                }
-            }
-        }
+        self.0.strong_count() > 0
     }
 }
 
@@ -693,10 +747,21 @@ impl<Reader: Read> Drop for DeliveryReceiver<Reader> {
 pub(crate) enum Sender<S> {
     Socket(S),
     #[cfg(feature = "testing")]
-    InProcess {
-        bus: Arc<Bus>,
-        local: bool,
-    },
+    InProcess(Arc<Bus>),
+}
+
+impl<S> Sender<S> {
+    /// The socket, when the publisher sends over one.
+    // Without the `testing` feature a sender is always a socket; the in-process variant is what
+    // makes the answer optional.
+    #[cfg_attr(not(feature = "testing"), allow(clippy::unnecessary_wraps))]
+    pub(crate) const fn socket(&self) -> Option<&S> {
+        match self {
+            Self::Socket(socket) => Some(socket),
+            #[cfg(feature = "testing")]
+            Self::InProcess(_) => None,
+        }
+    }
 }
 
 /// The socket side of any subscription, one delivery at a time, which is all a receive on a ZMTP
