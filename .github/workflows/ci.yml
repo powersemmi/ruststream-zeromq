@@ -168,24 +168,11 @@ jobs:
       # Minimal versions is one chain: each step runs only when the one before it succeeded, since
       # a step on a graph that failed to resolve checks nothing.
       # The full flag rather than -Z direct-minimal-versions: the narrow one leaves the assembled
-      # graph unverified, and that is what a user builds. It costs the pinning list below.
+      # graph unverified, and that is what a user builds.
       - name: Resolve minimal versions
         id: minimal-resolve
         if: "!cancelled() && env.RUST_CHANGED == 'true'"
         run: cargo +nightly update -Z minimal-versions
-
-      # `zeromq` declares `async-trait = "0.1"`, `thiserror = "1"` and `log = "0.4"`, and the first
-      # release of each predates what it uses: async-trait 0.1.0 does not build against the `quote`
-      # its own manifest admits, thiserror 1.0.0 has no `#[from]`, and log 0.4.0 has no
-      # path-qualified macros. Too-loose bounds in a third-party manifest; drop each entry when
-      # zeromq's own floor moves past it.
-      - name: Pin dependencies whose declared bounds are too loose
-        id: minimal-pin
-        if: "!cancelled() && steps.minimal-resolve.outcome == 'success'"
-        run: |
-          cargo update -p async-trait --precise 0.1.20
-          cargo update -p thiserror@1.0.0 --precise 1.0.2
-          cargo update -p log --precise 0.4.4
 
       # Minimum dependencies on the minimum compiler: the worst case a user can assemble.
       # Resolution above needs nightly, so only this step drops to the floor.
@@ -193,7 +180,7 @@ jobs:
       # out of the cache.
       - name: Build and test against minimal versions
         id: minimal-test
-        if: "!cancelled() && steps.minimal-pin.outcome == 'success'"
+        if: "!cancelled() && steps.minimal-resolve.outcome == 'success'"
         env:
           RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.toolchain }}
           CARGO_TARGET_DIR: ${{ runner.temp }}/target-minimal
