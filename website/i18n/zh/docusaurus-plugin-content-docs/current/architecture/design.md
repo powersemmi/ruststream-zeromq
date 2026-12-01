@@ -1,13 +1,13 @@
 ---
 title: 设计
 sidebar_position: 2
-description: "ruststream-zeromq 的位置：在 RustStream 运行时与 zeromq 客户端之间，每个订阅和每个发布者各有一个套接字，没有服务器。"
+description: "ruststream-zeromq 的位置：在 RustStream 运行时与 omq.rs 客户端之间，每个订阅和每个发布者各有一个套接字，没有服务器。"
 ---
 
 import {Diagram} from '@site/src/components/Diagrams';
 
 export const words = {
-  "title": "自上而下依次是服务、RustStream 运行时、本 crate、zeromq 客户端和对端",
+  "title": "自上而下依次是服务、RustStream 运行时、本 crate、omq.rs 客户端和对端",
   "text": "以文字阅读本图",
   "service": "你的服务",
   "handlers": ["#[subscriber]", "订阅者处理器"],
@@ -15,12 +15,12 @@ export const words = {
   "core": "RustStream 核心",
   "runtime": ["运行时：分发、编解码器、重试，", "在客户端组装的批"],
   "crate": "ruststream-zeromq",
-  "subscriptions": ["订阅：一个任务", "把套接字读进", "有界通道"],
+  "subscriptions": ["订阅：读取", "自己的套接字，", "每个对端一个队列，深度为 read_ahead"],
   "publishers": ["发布者：一个套接字，", "绑定端在启动时接入，", "拨号端在第一次发布时接入"],
   "brokers": ["ZmqQueue、ZmqFanout、", "ZmqRpc"],
   "lifecycle": ["共享状态：", "端点、已绑定的", "监听器、关闭标记"],
   "wire": ["帧布局", "名称、消息头、载荷"],
-  "client": "zeromq 客户端",
+  "client": "omq.rs 客户端",
   "receiving": ["PULL、SUB、ROUTER"],
   "sending": ["PUSH、PUB、XPUB、", "ROUTER、DEALER"],
   "peers": ["对端：其他进程，任何语言，", "它们之间没有服务器"],
@@ -31,21 +31,21 @@ export const words = {
 
 # 设计
 
-`ruststream-zeromq` 所处的位置：在 RustStream 运行时与 `zeromq` 客户端之间，每个订阅和每个发布者各有一个套接字，没有服务器。
+`ruststream-zeromq` 所处的位置：在 RustStream 运行时与 `omq-tokio` 客户端之间，每个订阅和每个发布者各有一个套接字，没有服务器。
 
 <Diagram name="design" words={words} />
 
-本 crate 在 [`zeromq`](https://docs.rs/zeromq/0.6.0/zeromq/) 之上实现核心的 Broker trait，`zeromq` 是用 Rust 编写的 ZeroMQ 客户端。它上面的运行时对每个 Broker 都相同。ZeroMQ 特有的一切都在本 crate 里：[三个 Broker](../components/broker/index.md)（每种套接字模式一个）、[帧布局](zeromq/frames.md)、[ack 的含义](../components/settlement/index.md)，以及[重试副本发往何处](../components/settlement/out-retry.md)。
+本 crate 在 [`omq-tokio`](https://docs.rs/omq-tokio) 之上实现核心的 Broker trait，`omq-tokio` 是 omq.rs 的 ZeroMQ 客户端，用 Rust 编写，基于 tokio。它上面的运行时对每个 Broker 都相同。ZeroMQ 特有的一切都在本 crate 里：[三个 Broker](../components/broker/index.md)（每种套接字模式一个）、[帧布局](zeromq/frames.md)、[ack 的含义](../components/settlement/index.md)，以及[重试副本发往何处](../components/settlement/out-retry.md)。
 
 每个 Broker 以类型携带其端点所在的一端：`Bind` 或 `Connect`。这一端决定订阅能否为自己的重试副本寻址，而类型让这成为编译期的事实。[`ZmqRpc`](../components/broker/zmq-rpc.md) 没有这个类型参数：它的副本总是发往挂载点指定的地方。
 
 [订阅](../components/subscriptions/index.md)就是一个名称，Broker 携带 `read_ahead`，其余配置就是端点。[发布](../components/publishing/index.md)只携带自己的帧，因为 ZMTP 发送只接收帧。
 
-每个订阅打开自己的套接字，并由一个任务拥有它。该任务一次读一条消息，放进处理器从中取消息的通道，见[背压](backpressure.md)一页的图。每个发布者有自己的套接字：绑定一端的发布者在启动时接入，因此拨号连接它的对端能在第一条消息之前连上；拨号连接的发布者在第一次发布时接入。如果本服务为某个订阅绑定了一个端点，那么该端点上的发布者会拨号连接这个订阅的监听器。在广播上，它是一个 XPUB，在接入时等待一次订阅的过滤器，因此它的第一条消息不会被丢弃。
+每个订阅打开自己的套接字，一次读一条消息。客户端为它按每个对端最多保留 `read_ahead` 条消息，见[背压](backpressure.md)一页的图。每个发布者有自己的套接字：绑定一端的发布者在启动时接入，因此拨号连接它的对端能在第一条消息之前连上；拨号连接的发布者在第一次发布时接入。如果本服务为某个订阅绑定了一个端点，那么该端点上的发布者会拨号连接这个订阅的监听器。在广播上，它是一个 XPUB，在接入时等待一次订阅的过滤器，因此它的第一条消息不会被丢弃。
 
 每个套接字都在 Broker 建立连接时所在的运行时上接入，每个任务也在那里运行，无论是哪个运行时发出的请求。运行在独立线程上的处理器可以发布消息，它接入的套接字比该线程的运行时活得更久。
 
-队列发送在发布被丢弃后仍然有效。当对某个对端的发送正在等待时，客户端会把这个对端移出轮转，因此在这一刻被丢弃的发送会永久失去这个对端。发布者把进行中的发送保存在自己的套接字旁边，下一次发布先完成它，再进行自己的发送。本 crate 禁止 `unsafe` 代码，因此由 `selfie` 和 `aliasable` 这两个 crate 持有借用套接字的发送。每个发布者的套接字只装箱一次，一次发布在客户端的开销之外不增加内存分配。
+每次发布在被丢弃后都不受影响：客户端要么整条接收消息，要么完全不接收，因此被丢弃的发布不发送任何东西，发布者保持原样。被丢弃的套接字仍会投递它已接收的消息，与 libzmq 套接字一样。
 
 ## 进程内 {/* #in-process */}
 

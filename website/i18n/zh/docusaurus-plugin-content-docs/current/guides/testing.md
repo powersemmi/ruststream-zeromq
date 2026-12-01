@@ -84,7 +84,7 @@ ZeroMQ 不存储任何东西，因此延迟结束时，`retry_after` 把任务�
 `ack` 和 `nack` 报告 `AckError::Unsupported`，与套接字上相同，因此靠普通 retry 结算的处理器会让它的测试失败。
 
 进程内的投递通道没有上限。
-背压、[`read_ahead`](../components/subscriptions/read-ahead.md) 上限、广播的迟到订阅者、等待对端的五秒钟以及重新连接，只存在于真实套接字上。
+背压、[`read_ahead`](../components/subscriptions/read-ahead.md) 上限、广播的迟到订阅者、绑定一端等待对端的五秒钟以及重新连接，只存在于真实套接字上。
 
 ## 基于套接字的同一个测试 {/* #the-same-test-over-sockets */}
 

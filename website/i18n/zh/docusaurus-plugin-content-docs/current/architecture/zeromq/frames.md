@@ -10,7 +10,7 @@ export const words = {
   "title": "ZMTP 连接的建立过程，以及本 crate 的一条消息由哪三帧组成",
   "text": "以文字阅读本图",
   "connection": "ZMTP 连接，双方对端",
-  "greeting": ["问候", "签名、3.0 版本、NULL 机制"],
+  "greeting": ["问候", "签名、3.1 版本、NULL 机制"],
   "ready": ["READY 命令", "Socket-Type，套接字有身份时还有 Identity"],
   "messages": ["消息", "由帧组成，除最后一帧外都带 MORE 标志"],
   "message": "本 crate 的一条消息",
@@ -47,7 +47,7 @@ ZMTP 连接以问候和 READY 命令开始，之后承载由帧组成的消息�
 
 <Diagram name="frames" words={words} />
 
-ZMTP 是每个 ZeroMQ 套接字底下的协议。双方对端各自发送问候，其中包含协议版本和安全机制。`zeromq` 客户端以 3.0 版本和 NULL 机制问候，这种机制既不认证也不加密。随后每个对端发送一个带有自身套接字类型的 READY 命令。如果两种类型不能配对，连接就此结束。
+ZMTP 是每个 ZeroMQ 套接字底下的协议。双方对端各自发送问候，其中包含协议版本和安全机制。客户端以 3.1 版本（对以 3.0 问候的对端则用 3.0）和 NULL 机制问候，这种机制既不认证也不加密。随后每个对端发送一个带有自身套接字类型的 READY 命令。如果两种类型不能配对，连接就此结束。
 
 一条消息是一组帧。除最后一帧外，每一帧都带 MORE 标志，接收方由此知道一条消息在哪里结束。套接字要么交出整条消息，要么什么也不交出。
 
@@ -65,4 +65,4 @@ ZMTP 是每个 ZeroMQ 套接字底下的协议。双方对端各自发送问候�
 
 请求通过它自己的 DEALER 发出，带着自己的随机身份，因此一个回答只能到达提出它的那个请求。请求带有 `correlation-id` 消息头，调用方设置了它就保留原值。带有相同 id 的回复完成这个请求。[身份帧](../../components/wire/identity.md)一页列出了这些消息头。
 
-协议是 [ZMTP 3.0](https://rfc.zeromq.org/spec/23/)，身份信封来自[请求-回复模式](https://rfc.zeromq.org/spec/28/)。
+协议是 [ZMTP 3.1](https://rfc.zeromq.org/spec/37/)，身份信封来自[请求-回复模式](https://rfc.zeromq.org/spec/28/)。

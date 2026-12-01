@@ -126,8 +126,8 @@ b'reply' b'correlation-id: 42' {'customer': 3, 'approved': True}
 
 ## 版本与安全 {/* #versions-and-security */}
 
-客户端以 ZMTP 3.0 问候每个对端。
-libzmq 4 使用 ZMTP 3.1，并接受 3.0 的对端；`zeromq` 客户端针对 libzmq 做过测试。
+客户端以 ZMTP 3.1 问候每个对端，对以 3.0 问候的对端则使用 3.0。
+libzmq 4 使用 ZMTP 3.1；客户端 [omq.rs](https://docs.rs/omq-tokio) 针对 libzmq 做过测试。
 握手使用 NULL 机制，因此对端无需凭据即可加入。
 流量是明文：[在生产环境中运行](production.md)讲解了应在什么环境中运行它。
 
@@ -142,5 +142,5 @@ libzmq 4 使用 ZMTP 3.1，并接受 3.0 的对端；`zeromq` 客户端针对 li
 
 进程内测试像对端那样推送一个任务，并检查发布在 `jobs.done` 上的通告。
 第二个测试用 `TestApp::start_live` 在真实套接字上运行服务。
-一个原始的 `zeromq` DEALER 扮演外部对端：它手工组成请求帧，并检查答案的三帧。
+客户端的一个原始 DEALER 扮演外部对端：它手工组成请求帧，并检查答案的三帧。
 应答方绑定一个测试自己的套接字路径，因此并行运行的测试互不干扰。
