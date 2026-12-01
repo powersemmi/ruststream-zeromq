@@ -1,5 +1,5 @@
 //! The received frames an [`Envelope`](super::Envelope) opens: [`ReceivedFrames`], each
-//! [`Frame`] of it, and the [`Name`] a layout reads out of one.
+//! [`Frame`] of it, and the [`NameFrame`] a layout reads out of one.
 //!
 //! They hold the client's own storage: a frame of up to 62 bytes is kept inline and a larger one
 //! shares the buffer it was read into, so opening a message copies and allocates nothing.
@@ -25,7 +25,7 @@ use crate::error::ZmqError;
 ///
 /// ```
 /// use ruststream::{Bytes, HeaderMap};
-/// use ruststream_zeromq::envelope::{Envelope, Name, Opened, Pattern, ReceivedFrames, SealError};
+/// use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
 /// use ruststream_zeromq::fanout::prelude::*;
 /// use ruststream_zeromq::ZmqError;
 /// use serde::Deserialize;
@@ -44,9 +44,9 @@ use crate::error::ZmqError;
 ///     fn open(&self, _pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
 ///         let frame = frames.pop_front().unwrap_or_default();
 ///         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
-///             return Ok(Opened::new(Name::default(), (), frame));
+///             return Ok(Opened::new(NameFrame::default(), (), frame));
 ///         };
-///         let name = Name::new(frame.slice(..at))?;
+///         let name = NameFrame::new(frame.slice(..at))?;
 ///         Ok(Opened::new(name, (), frame.slice(at + 1..)))
 ///     }
 ///
@@ -193,16 +193,16 @@ impl fmt::Debug for Frame {
 /// The name of a received message: a [`Frame`] checked to be UTF-8, empty for a layout that
 /// carries none.
 ///
-/// The check runs once, in [`Name::new`], so a delivery reads its name as `&str` without
+/// The check runs once, in [`NameFrame::new`], so a delivery reads its name as `&str` without
 /// checking again.
 ///
 /// # Examples
 ///
 /// See [`Frame`]: an envelope reads the name out of the frame that carries it.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct Name(Frame);
+pub struct NameFrame(Frame);
 
-impl Name {
+impl NameFrame {
     /// The name `frame` holds.
     ///
     /// # Errors
@@ -223,13 +223,13 @@ impl Name {
     }
 }
 
-impl fmt::Debug for Name {
+impl fmt::Debug for NameFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
-impl fmt::Display for Name {
+impl fmt::Display for NameFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -332,10 +332,10 @@ mod tests {
 
     #[test]
     fn a_name_that_is_not_utf8_is_refused() {
-        let refused = Name::new(Frame::from(&b"\xff"[..])).expect_err("not UTF-8");
+        let refused = NameFrame::new(Frame::from(&b"\xff"[..])).expect_err("not UTF-8");
         assert!(refused.to_string().contains("UTF-8"), "{refused}");
         assert_eq!(
-            Name::new(Frame::from(&b"jobs"[..]))
+            NameFrame::new(Frame::from(&b"jobs"[..]))
                 .expect("UTF-8")
                 .as_str(),
             "jobs"

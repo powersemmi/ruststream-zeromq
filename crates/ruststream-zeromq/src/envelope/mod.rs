@@ -24,7 +24,7 @@ use crate::common::{Read, Unsent};
 use crate::error::ZmqError;
 use crate::message::ZmqMessage;
 
-pub use self::frame::{Frame, Name, ReceivedFrames};
+pub use self::frame::{Frame, NameFrame, ReceivedFrames};
 pub use self::framed::Framed;
 pub use self::frames::Frames;
 pub use self::noop::NoOp;
@@ -40,7 +40,7 @@ pub use self::noop::NoOp;
 ///
 /// ```
 /// use ruststream::{Bytes, HeaderMap};
-/// use ruststream_zeromq::envelope::{Envelope, Name, Opened, Pattern, ReceivedFrames, SealError};
+/// use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
 /// use ruststream_zeromq::queue::prelude::*;
 /// use ruststream_zeromq::ZmqError;
 /// use serde::Deserialize;
@@ -58,8 +58,8 @@ pub use self::noop::NoOp;
 ///
 ///     fn open(&self, pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
 ///         let name = match (pattern, frames.len()) {
-///             (Pattern::PubSub, 2) => Name::new(frames.pop_front().unwrap_or_default())?,
-///             _ => Name::default(),
+///             (Pattern::PubSub, 2) => NameFrame::new(frames.pop_front().unwrap_or_default())?,
+///             _ => NameFrame::default(),
 ///         };
 ///         let payload = frames.last().unwrap_or_default();
 ///         Ok(Opened::new(name, (), payload))
@@ -127,7 +127,7 @@ pub enum Pattern {
 ///
 /// ```
 /// # use ruststream::{Bytes, HeaderMap};
-/// # use ruststream_zeromq::envelope::{Envelope, Name, Opened, Pattern, ReceivedFrames, SealError};
+/// # use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
 /// # use ruststream_zeromq::fanout::prelude::*;
 /// # use ruststream_zeromq::ZmqError;
 /// # use serde::Deserialize;
@@ -142,13 +142,13 @@ pub enum Pattern {
 /// #     const NAME: &'static str = "spaced";
 /// #
 /// #     const CARRIES_HEADERS: bool = false;
-///     fn open(&self, _pattern: Pattern, frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
+///     fn open(&self, _pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
 ///         let frame = frames.pop_front().unwrap_or_default();
 ///         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
 ///             // A frame without a space is a peer's payload, with no name.
-///             return Ok(Opened::new(Name::default(), (), frame));
+///             return Ok(Opened::new(NameFrame::default(), (), frame));
 ///         };
-///         let name = Name::new(frame.slice(..at))?;
+///         let name = NameFrame::new(frame.slice(..at))?;
 ///         Ok(Opened::new(name, (), frame.slice(at + 1..)))
 ///     }
 /// #     fn headers(_head: &()) -> Result<HeaderMap, ZmqError> {
@@ -190,7 +190,7 @@ pub enum Pattern {
 /// ```
 #[derive(Debug)]
 pub struct Opened<Head> {
-    pub(crate) name: Name,
+    pub(crate) name: NameFrame,
     pub(crate) head: Head,
     pub(crate) payload: Frame,
 }
@@ -206,7 +206,7 @@ impl<Head> Opened<Head> {
     ///
     /// ```
     /// # use ruststream::{Bytes, HeaderMap};
-    /// # use ruststream_zeromq::envelope::{Envelope, Name, Opened, Pattern, ReceivedFrames, SealError};
+    /// # use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
     /// # use ruststream_zeromq::fanout::prelude::*;
     /// # use ruststream_zeromq::ZmqError;
     /// # use serde::Deserialize;
@@ -221,13 +221,13 @@ impl<Head> Opened<Head> {
     /// #     const NAME: &'static str = "spaced";
     /// #
     /// #     const CARRIES_HEADERS: bool = false;
-    ///     fn open(&self, _pattern: Pattern, frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
+    ///     fn open(&self, _pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
     ///         let frame = frames.pop_front().unwrap_or_default();
     ///         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
     ///             // A frame without a space is a peer's payload, with no name.
-    ///             return Ok(Opened::new(Name::default(), (), frame));
+    ///             return Ok(Opened::new(NameFrame::default(), (), frame));
     ///         };
-    ///         let name = Name::new(frame.slice(..at))?;
+    ///         let name = NameFrame::new(frame.slice(..at))?;
     ///         Ok(Opened::new(name, (), frame.slice(at + 1..)))
     ///     }
     /// #     fn headers(_head: &()) -> Result<HeaderMap, ZmqError> {
@@ -268,7 +268,7 @@ impl<Head> Opened<Head> {
     /// # }
     /// ```
     #[must_use]
-    pub fn new(name: Name, head: Head, payload: Frame) -> Self {
+    pub fn new(name: NameFrame, head: Head, payload: Frame) -> Self {
         Self {
             name,
             head,
@@ -289,7 +289,7 @@ impl<Head> Opened<Head> {
 ///
 /// ```
 /// # use ruststream::{Bytes, HeaderMap};
-/// # use ruststream_zeromq::envelope::{Envelope, Name, Opened, Pattern, ReceivedFrames, SealError};
+/// # use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
 /// # use ruststream_zeromq::fanout::prelude::*;
 /// # use ruststream_zeromq::ZmqError;
 /// # use serde::Deserialize;
@@ -304,13 +304,13 @@ impl<Head> Opened<Head> {
 /// #     const NAME: &'static str = "spaced";
 /// #
 /// #     const CARRIES_HEADERS: bool = false;
-/// #     fn open(&self, _pattern: Pattern, frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
+/// #     fn open(&self, _pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
 /// #         let frame = frames.pop_front().unwrap_or_default();
 /// #         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
 /// #             // A frame without a space is a peer's payload, with no name.
-/// #             return Ok(Opened::new(Name::default(), (), frame));
+/// #             return Ok(Opened::new(NameFrame::default(), (), frame));
 /// #         };
-/// #         let name = Name::new(frame.slice(..at))?;
+/// #         let name = NameFrame::new(frame.slice(..at))?;
 /// #         Ok(Opened::new(name, (), frame.slice(at + 1..)))
 /// #     }
 /// #     fn headers(_head: &()) -> Result<HeaderMap, ZmqError> {
@@ -363,7 +363,7 @@ impl SealError {
     ///
     /// ```
     /// # use ruststream::{Bytes, HeaderMap};
-    /// # use ruststream_zeromq::envelope::{Envelope, Name, Opened, Pattern, ReceivedFrames, SealError};
+    /// # use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
     /// # use ruststream_zeromq::fanout::prelude::*;
     /// # use ruststream_zeromq::ZmqError;
     /// # use serde::Deserialize;
@@ -378,13 +378,13 @@ impl SealError {
     /// #     const NAME: &'static str = "spaced";
     /// #
     /// #     const CARRIES_HEADERS: bool = false;
-    /// #     fn open(&self, _pattern: Pattern, frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
+    /// #     fn open(&self, _pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
     /// #         let frame = frames.pop_front().unwrap_or_default();
     /// #         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
     /// #             // A frame without a space is a peer's payload, with no name.
-    /// #             return Ok(Opened::new(Name::default(), (), frame));
+    /// #             return Ok(Opened::new(NameFrame::default(), (), frame));
     /// #         };
-    /// #         let name = Name::new(frame.slice(..at))?;
+    /// #         let name = NameFrame::new(frame.slice(..at))?;
     /// #         Ok(Opened::new(name, (), frame.slice(at + 1..)))
     /// #     }
     /// #     fn headers(_head: &()) -> Result<HeaderMap, ZmqError> {
@@ -460,7 +460,7 @@ impl SealError {
 ///
 /// ```
 /// use ruststream::{Bytes, HeaderMap};
-/// use ruststream_zeromq::envelope::{Envelope, Name, Opened, Pattern, ReceivedFrames, SealError};
+/// use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
 /// use ruststream_zeromq::fanout::prelude::*;
 /// use ruststream_zeromq::ZmqError;
 /// use serde::Deserialize;
@@ -475,13 +475,13 @@ impl SealError {
 ///     const NAME: &'static str = "spaced";
 ///
 ///     const CARRIES_HEADERS: bool = false;
-///     fn open(&self, _pattern: Pattern, frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
+///     fn open(&self, _pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
 ///         let frame = frames.pop_front().unwrap_or_default();
 ///         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
 ///             // A frame without a space is a peer's payload, with no name.
-///             return Ok(Opened::new(Name::default(), (), frame));
+///             return Ok(Opened::new(NameFrame::default(), (), frame));
 ///         };
-///         let name = Name::new(frame.slice(..at))?;
+///         let name = NameFrame::new(frame.slice(..at))?;
 ///         Ok(Opened::new(name, (), frame.slice(at + 1..)))
 ///     }
 ///     fn headers(_head: &()) -> Result<HeaderMap, ZmqError> {

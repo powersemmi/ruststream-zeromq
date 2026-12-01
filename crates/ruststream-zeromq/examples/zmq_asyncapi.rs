@@ -158,7 +158,7 @@ mod tests {
             json!({
                 "host": "0.0.0.0:5557",
                 "protocol": "zeromq",
-                "protocolVersion": "3.0",
+                "protocolVersion": "3.1",
                 "bindings": {
                     "x-ruststream-zeromq": {
                         "transport": "tcp",

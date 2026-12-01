@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use ruststream::{AckError, HeaderMap, IncomingMessage, Settle, Str};
 
-use crate::envelope::{Envelope, Frame, Frames, Name, Opened};
+use crate::envelope::{Envelope, Frame, Frames, NameFrame, Opened};
 #[cfg(feature = "testing")]
 use crate::in_process::Release;
 use crate::rpc::{REPLY_TO_HEADER, reply_address};
@@ -22,7 +22,7 @@ use crate::rpc::{REPLY_TO_HEADER, reply_address};
 /// Delivery is at most once and there is no durability, so acknowledgement is reported as
 /// [`AckError::Unsupported`] rather than emulated.
 pub struct ZmqMessage<Env: Envelope = Frames> {
-    name: Name,
+    name: NameFrame,
     payload: Frame,
     head: Env::Head,
     headers: OnceLock<HeaderMap>,
@@ -36,7 +36,7 @@ pub struct ZmqMessage<Env: Envelope = Frames> {
 // delivery channel and the batch buffer by value, so a field more is a copy more per message.
 #[cfg(not(feature = "testing"))]
 const _: () =
-    assert!(size_of::<ZmqMessage>() == size_of::<(Name, Frame, Frame, OnceLock<HeaderMap>)>());
+    assert!(size_of::<ZmqMessage>() == size_of::<(NameFrame, Frame, Frame, OnceLock<HeaderMap>)>());
 
 impl<Env: Envelope> fmt::Debug for ZmqMessage<Env> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -270,7 +270,7 @@ mod tests {
         let peer = Bytes::from_static(&[0xde, 0xad]);
         let request = ZmqRequest::new(
             ZmqMessage::<Frames>::new(Opened::new(
-                Name::new(Frame::from(&b"greeter"[..])).expect("UTF-8"),
+                NameFrame::new(Frame::from(&b"greeter"[..])).expect("UTF-8"),
                 Frame::from(&b"x-tenant: acme"[..]),
                 Frame::from(&b"{}"[..]),
             )),

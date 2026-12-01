@@ -275,7 +275,7 @@ async fn a_single_frame_from_a_plain_push_is_the_payload() {
     raw.connect(address.as_str())
         .await
         .expect("raw peer connects");
-    raw.send(Message::single(Bytes::from_static("{\"id\":2}".as_bytes())))
+    raw.send(Message::single(Bytes::from_static(b"{\"id\":2}")))
         .await
         .expect("raw send succeeds");
 
@@ -321,7 +321,7 @@ async fn a_single_frame_from_a_plain_pub_is_the_payload_its_prefix_matched() {
     let mut received = None;
     for _ in 0..50 {
         raw.send(Message::single(Bytes::from_static(
-            "orders.eu 7".as_bytes(),
+            b"orders.eu 7",
         )))
         .await
         .expect("raw send succeeds");
@@ -362,7 +362,7 @@ async fn a_single_frame_request_from_a_plain_dealer_is_the_payload() {
         .await
         .expect("raw peer connects");
     raw.send(Message::single(Bytes::from_static(
-        "{\"amount\":3}".as_bytes(),
+        b"{\"amount\":3}",
     )))
     .await
     .expect("raw send succeeds");

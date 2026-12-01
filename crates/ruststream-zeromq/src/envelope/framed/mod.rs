@@ -13,7 +13,7 @@ use bytes::Bytes;
 use ruststream::HeaderMap;
 use ruststream::codec::Codec;
 
-use super::{Envelope, Frame, Name, Opened, Pattern, ReceivedFrames, SealError};
+use super::{Envelope, Frame, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
 use crate::error::ZmqError;
 
 /// The name frame, then one frame holding a document of `DocumentCodec`: `headers`, a map of text
@@ -189,9 +189,9 @@ impl<DocumentCodec: FramedCodec> Envelope for Framed<DocumentCodec> {
     ) -> Result<Opened<Self::Head>, ZmqError> {
         let count = frames.len();
         match (frames.pop_front(), frames.pop_front()) {
-            (Some(payload), None) => Ok(Opened::new(Name::default(), None, payload)),
+            (Some(payload), None) => Ok(Opened::new(NameFrame::default(), None, payload)),
             (Some(name), Some(document)) if frames.is_empty() => {
-                let name = Name::new(name)?;
+                let name = NameFrame::new(name)?;
                 let document = document.into_bytes();
                 Ok(match self.codec.open_document(&document) {
                     Some(payload) => Opened::new(name, Some(document), Frame::from(payload)),

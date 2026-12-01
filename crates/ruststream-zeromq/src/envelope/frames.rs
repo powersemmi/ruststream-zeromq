@@ -24,7 +24,7 @@
 use bytes::Bytes;
 use ruststream::HeaderMap;
 
-use super::{Envelope, Frame, Name, Opened, Pattern, ReceivedFrames, SealError};
+use super::{Envelope, Frame, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
 use crate::error::ZmqError;
 
 /// The three-frame layout, name, headers and payload: the default of every broker, and the one
@@ -80,13 +80,15 @@ impl Envelope for Frames {
         let count = frames.len();
         match (frames.pop_front(), frames.pop_front(), frames.pop_front()) {
             (Some(payload), None, None) => {
-                Ok(Opened::new(Name::default(), Frame::default(), payload))
+                Ok(Opened::new(NameFrame::default(), Frame::default(), payload))
             }
-            (Some(name), Some(payload), None) => {
-                Ok(Opened::new(Name::new(name)?, Frame::default(), payload))
-            }
+            (Some(name), Some(payload), None) => Ok(Opened::new(
+                NameFrame::new(name)?,
+                Frame::default(),
+                payload,
+            )),
             (Some(name), Some(headers), Some(payload)) if frames.is_empty() => {
-                Ok(Opened::new(Name::new(name)?, headers, payload))
+                Ok(Opened::new(NameFrame::new(name)?, headers, payload))
             }
             _ => Err(ZmqError::Wire(format!(
                 "a message of {count} frames does not follow the layout of one to three frames \

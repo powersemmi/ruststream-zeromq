@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use ruststream_zeromq::ZmqError;
 use ruststream_zeromq::envelope::{
-    Envelope, Framed, Name, NoOp, Opened, Pattern, ReceivedFrames, SealError,
+    Envelope, Framed, NameFrame, NoOp, Opened, Pattern, ReceivedFrames, SealError,
 };
 use ruststream_zeromq::prelude::*;
 
@@ -36,9 +36,9 @@ impl Envelope for Spaced {
         let frame = frames.pop_front().unwrap_or_default();
         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
             // A frame without a space is a peer's payload, with no name.
-            return Ok(Opened::new(Name::default(), (), frame));
+            return Ok(Opened::new(NameFrame::default(), (), frame));
         };
-        let name = Name::new(frame.slice(..at))?;
+        let name = NameFrame::new(frame.slice(..at))?;
         Ok(Opened::new(name, (), frame.slice(at + 1..)))
     }
 
