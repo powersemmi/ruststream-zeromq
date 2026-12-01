@@ -8,7 +8,9 @@
 use std::pin::pin;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::StreamExt;
+use omq_tokio::{Context as Zmq, Message, Options as ZmqOptions, SocketType};
 use ruststream::codec::{Codec, JsonCodec};
 use ruststream::prelude::*;
 use ruststream::runtime::{DefaultSlot, Outgoing, PublishContext};
@@ -22,7 +24,6 @@ use ruststream_zeromq::{
     ZmqEndpoint, ZmqFanout, ZmqFanoutPublish, ZmqQueue, ZmqQueuePublish, ZmqRpc, ZmqRpcPublish,
 };
 use serde::{Deserialize, Serialize};
-use zeromq::prelude::*;
 
 const LOOPBACK: &str = "tcp://127.0.0.1:0";
 
@@ -419,10 +420,13 @@ macro_rules! a_plain_peer_is_read_as_its_payload {
                 .await
                 .expect("the subscription binds");
             let address = connected.bound_address().expect("the subscription bound");
-            let mut plain = zeromq::PushSocket::new();
-            plain.connect(&address).await.expect("the plain peer dials");
+            let plain = Zmq::current().socket(SocketType::Push, ZmqOptions::default());
             plain
-                .send(zeromq::ZmqMessage::from(r#"{"id":7}"#))
+                .connect(address.as_str())
+                .await
+                .expect("the plain peer dials");
+            plain
+                .send(Message::single(Bytes::from_static(br#"{"id":7}"#)))
                 .await
                 .expect("the plain peer sends");
 

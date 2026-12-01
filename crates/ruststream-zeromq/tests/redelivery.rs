@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt;
+use omq_tokio::{Context as Zmq, Message, Options, Socket, SocketType};
 use ruststream::prelude::*;
 use ruststream::runtime::{Bindable, RETRY_COUNT_HEADER};
 use ruststream::testing::{InProcess, TestApp};
@@ -28,7 +29,6 @@ use ruststream_zeromq::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
-use zeromq::{PubSocket, PushSocket, Socket, SocketSend};
 
 #[derive(Debug, Deserialize, PartialEq, Serialize, Outgoing)]
 struct Job {
@@ -638,8 +638,8 @@ async fn a_dead_letter_destination_takes_the_spent_delivery_over_a_socket() {
 
 /// A ventilator the way a foreign peer runs one: a raw PUSH socket listening on an ephemeral
 /// port, and the address a worker dials.
-async fn ventilator() -> (PushSocket, String) {
-    let mut socket = PushSocket::new();
+async fn ventilator() -> (Socket, String) {
+    let socket = Zmq::current().socket(SocketType::Push, Options::default());
     let address = socket
         .bind("tcp://127.0.0.1:0")
         .await
@@ -648,27 +648,18 @@ async fn ventilator() -> (PushSocket, String) {
     (socket, address)
 }
 
-/// Pushes one job in the documented three frames, waiting out the handshake a worker that has
-/// just dialled may still be settling: a PUSH socket with no peer attached hands the frames back.
-async fn push_job(ventilator: &mut PushSocket, name: &str, job: &Job) {
-    let mut frames = zeromq::ZmqMessage::from(name.to_owned());
-    frames.push_back(Bytes::new());
-    frames.push_back(Bytes::from(
-        serde_json::to_vec(job).expect("the job encodes"),
-    ));
-    timeout(LIVE_TIMEOUT, async {
-        loop {
-            match ventilator.send(frames.clone()).await {
-                Ok(()) => break,
-                Err(zeromq::ZmqError::ReturnToSender { .. }) => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(err) => panic!("the ventilator could not push: {err}"),
-            }
-        }
-    })
-    .await
-    .expect("a worker attaches to the ventilator before the deadline");
+/// Pushes one job in the documented three frames, waiting for the worker that has just dialled to
+/// attach: a PUSH socket with no peer holds the send until one does.
+async fn push_job(ventilator: &Socket, name: &str, job: &Job) {
+    let frames = Message::multipart([
+        Bytes::from(name.to_owned()),
+        Bytes::new(),
+        Bytes::from(serde_json::to_vec(job).expect("the job encodes")),
+    ]);
+    timeout(LIVE_TIMEOUT, ventilator.send(frames))
+        .await
+        .expect("a worker attaches to the ventilator before the deadline")
+        .expect("the ventilator pushes the job");
 }
 
 /// A worker that dials a ventilator cannot hand a copy back to it, so its mount names where the
@@ -682,7 +673,7 @@ async fn a_connect_role_workers_copy_reaches_the_queue_its_mount_names() {
     let from_retries = egress.bind(ZmqQueuePublish);
     let retries = ZmqQueue::new(ZmqEndpoint::bind("tcp://127.0.0.1:0")).bindable();
     let copies = retries.bind(ZmqQueuePublish);
-    let (mut ventilator, jobs) = ventilator().await;
+    let (ventilator, jobs) = ventilator().await;
 
     let app = RustStream::new(AppInfo::new("zmq-live-worker-retry", "0.0.0"))
         .with_broker(ZmqQueue::new(ZmqEndpoint::connect(jobs)), |b| {
@@ -696,7 +687,7 @@ async fn a_connect_role_workers_copy_reaches_the_queue_its_mount_names() {
         })
         .with_broker(egress, |b| b);
     let running = app.start().await.expect("the app starts");
-    push_job(&mut ventilator, "jobs", &Job { id: 21 }).await;
+    push_job(&ventilator, "jobs", &Job { id: 21 }).await;
 
     assert_eq!(
         next_report(&mut reports).await,
@@ -763,7 +754,7 @@ async fn a_connect_role_publish_is_refused_in_the_sockets_words_in_process() {
 /// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connect_role_fan_out_publish_is_refused_in_the_sockets_words_in_process() {
-    let mut source = PubSocket::new();
+    let source = Zmq::current().socket(SocketType::Pub, Options::default());
     let address = source
         .bind("tcp://127.0.0.1:0")
         .await

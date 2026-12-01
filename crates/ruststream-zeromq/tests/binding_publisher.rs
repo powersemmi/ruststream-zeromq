@@ -9,9 +9,9 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use bytes::Bytes;
+use omq_tokio::{Context, Message, Options, Socket, SocketType};
 use ruststream::{Broker, BytesMut, OutgoingMessage, PublishPolicy, Publisher, Take};
 use ruststream_zeromq::{ZmqEndpoint, ZmqFanout, ZmqFanoutPublish, ZmqQueue, ZmqQueuePublish};
-use zeromq::prelude::*;
 
 /// Long enough that a slow machine does not fail a message that is already on its way.
 const WAIT: Duration = Duration::from_secs(10);
@@ -34,8 +34,8 @@ fn message(name: &'static str, payload: &'static [u8]) -> OutgoingMessage<'stati
     OutgoingMessage::produced(name, BytesMut::from(payload))
 }
 
-fn payload(frames: &zeromq::ZmqMessage) -> Option<Bytes> {
-    frames.get(2).cloned()
+fn payload(frames: &Message) -> Option<Bytes> {
+    frames.part_bytes(2)
 }
 
 /// A PULL peer dials a binding queue publisher that has published nothing yet, connects, and
@@ -52,8 +52,8 @@ async fn a_pull_peer_connects_to_a_binding_queue_publisher_before_its_first_publ
         .await
         .expect("the publisher pairs");
 
-    let mut worker = zeromq::PullSocket::new();
-    tokio::time::timeout(CONNECT, worker.connect(&address))
+    let worker = Context::current().socket(SocketType::Pull, Options::default());
+    tokio::time::timeout(CONNECT, worker.connect(address.as_str()))
         .await
         .expect("the publisher listens before its first publish")
         .expect("the worker connects");
@@ -73,7 +73,7 @@ async fn a_pull_peer_connects_to_a_binding_queue_publisher_before_its_first_publ
 /// peer that has just connected arrives, as the pattern drops it.
 async fn publish_until_received(
     publisher: &impl Publisher<Payload = Take, Options = ()>,
-    subscriber: &mut zeromq::SubSocket,
+    subscriber: &Socket,
 ) -> Option<Bytes> {
     for _ in 0..ATTEMPTS {
         publisher
@@ -101,8 +101,8 @@ async fn a_sub_peer_connects_to_a_binding_fanout_publisher_before_its_first_publ
         .await
         .expect("the publisher pairs");
 
-    let mut subscriber = zeromq::SubSocket::new();
-    tokio::time::timeout(CONNECT, subscriber.connect(&address))
+    let subscriber = Context::current().socket(SocketType::Sub, Options::default());
+    tokio::time::timeout(CONNECT, subscriber.connect(address.as_str()))
         .await
         .expect("the publisher listens before its first publish")
         .expect("the subscriber connects");
@@ -112,7 +112,7 @@ async fn a_sub_peer_connects_to_a_binding_fanout_publisher_before_its_first_publ
         .expect("the subscriber subscribes");
 
     assert_eq!(
-        publish_until_received(&publisher, &mut subscriber)
+        publish_until_received(&publisher, &subscriber)
             .await
             .as_deref(),
         Some(&b"announced"[..]),
