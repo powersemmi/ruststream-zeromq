@@ -299,7 +299,7 @@ impl Bus {
             None => {
                 return Err(ZmqError::Send {
                     name: destination.to_owned(),
-                    reason: "Destination client not found by identity".to_owned(),
+                    reason: "no route to peer".to_owned(),
                 });
             }
         };

@@ -49,12 +49,15 @@ pub(crate) const FRAME_TABLE: usize = 4;
 
 /// A socket of `kind` on the broker's context, with the options every socket of this crate takes:
 /// a receive queue of `read_ahead` messages per peer, a PUB that waits for a slow subscriber
-/// instead of dropping its messages, and a ROUTER that reports an answer to a peer that has gone.
+/// instead of dropping its messages, a ROUTER that reports an answer to a peer that has gone, and
+/// a socket that, once dropped, still delivers what it accepted, as a libzmq socket does: a
+/// publish that returned is not lost because its publisher went away.
 pub(crate) fn socket(context: &Context, kind: SocketType, read_ahead: NonZeroUsize) -> Socket {
     let read_ahead = u32::try_from(read_ahead.get()).unwrap_or(u32::MAX);
     let options = Options::default()
         .recv_hwm(read_ahead)
-        .router_mandatory(true);
+        .router_mandatory(true)
+        .linger_forever();
     let options = Options {
         xpub_nodrop: true,
         ..options

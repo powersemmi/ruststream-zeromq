@@ -1,17 +1,18 @@
 //! A publisher that dials its peer, after that peer restarts on the same address.
 //!
-//! The client reconnects only a SUB socket on its own, and a publisher keeps the socket it
-//! attached. A publisher that lost its peer therefore drops that socket and dials again on its
-//! next publish, so it reaches the restarted peer. The subject is the transport, so these drive the
-//! connected forms over the loopback against a raw peer that is stopped and started again.
+//! The client dials a lost peer again by itself, so the publisher keeps its socket, no publish
+//! fails while the peer is away, and the publishes after the restart reach it. A message the
+//! dying connection had already taken goes with it, as on any socket. The subject is the
+//! transport, so these drive the connected forms over the loopback against a raw peer that is
+//! stopped and started again.
 
 use std::net::TcpListener;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ruststream::{Broker, BytesMut, OutgoingMessage, Publisher};
+use omq_tokio::{Context, Message, Options, Socket, SocketType};
+use ruststream::{Broker, BytesMut, OutgoingMessage, Publisher, Take};
 use ruststream_zeromq::{ZmqEndpoint, ZmqFanout, ZmqQueue};
-use zeromq::prelude::*;
 
 /// Long enough that a slow machine does not fail a message that is already on its way.
 const WAIT: Duration = Duration::from_secs(10);
@@ -31,132 +32,97 @@ fn message(name: &'static str, payload: &'static [u8]) -> OutgoingMessage<'stati
     OutgoingMessage::produced(name, BytesMut::from(payload))
 }
 
-fn payload(frames: &zeromq::ZmqMessage) -> Option<Bytes> {
-    frames.get(2).cloned()
+fn payload(frames: &Message) -> Option<Bytes> {
+    frames.part_bytes(2)
 }
 
-/// A queue publisher that dials a sink keeps working after the sink restarts. The first send
-/// into the dead connection is lost inside TCP and the next one fails, as on any socket; the
-/// publish after that dials the new sink and reaches it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dialing_queue_publisher_reaches_a_restarted_sink() {
-    let address = fixed_port();
-    let mut sink = zeromq::PullSocket::new();
-    sink.bind(&address).await.expect("the sink binds");
-    let connected = ZmqQueue::new(ZmqEndpoint::connect(address.clone()))
-        .connect()
-        .await
-        .expect("the queue connects");
-    let publisher = connected.publisher();
-    publisher
-        .publish(message("jobs", b"before"), None)
-        .await
-        .expect("the sink takes the first job");
-    let first = tokio::time::timeout(WAIT, sink.recv())
-        .await
-        .expect("the first job arrives")
-        .expect("the sink reads it");
-    assert_eq!(payload(&first).as_deref(), Some(&b"before"[..]));
-
-    // Closed rather than dropped: a drop stops the listener in the background, and binding the
-    // address again before that is refused.
-    let errors = sink.close().await;
-    assert!(errors.is_empty(), "the sink closes: {errors:?}");
-    let mut sink = zeromq::PullSocket::new();
-    sink.bind(&address).await.expect("the sink binds again");
-
-    // Publishes into the connection the old sink left behind, until the socket reports it dead.
-    let mut failed = false;
-    for _ in 0..ATTEMPTS {
-        if publisher
-            .publish(message("jobs", b"lost"), None)
+/// A raw peer of `kind` bound on `address`; a SUB subscribes to `orders` first.
+async fn peer(kind: SocketType, address: &str) -> Socket {
+    let socket = Context::current().socket(kind, Options::default());
+    if kind == SocketType::Sub {
+        socket
+            .subscribe("orders")
             .await
-            .is_err()
-        {
-            failed = true;
-            break;
-        }
+            .expect("the subscriber subscribes");
     }
-    assert!(
-        failed,
-        "a send into a dead connection fails within {ATTEMPTS} attempts"
-    );
-
-    publisher
-        .publish(message("jobs", b"after"), None)
-        .await
-        .expect("the publisher dials the restarted sink");
-    let after = tokio::time::timeout(WAIT, sink.recv())
-        .await
-        .expect("the job reaches the restarted sink")
-        .expect("the sink reads it");
-    assert_eq!(payload(&after).as_deref(), Some(&b"after"[..]));
+    socket.bind(address).await.expect("the peer binds");
+    socket
 }
 
-/// Publishes `name` until `subscriber` receives one: a PUB socket drops a message until the
-/// filter of a peer that has just connected arrives, as the pattern drops it, so the first
-/// publishes to a fresh connection may reach nobody.
+/// Publishes `payload_sent` under `name` until `receiver` reads one, and fails the test when a
+/// publish fails: the publisher waits out the restart rather than reporting it.
 async fn publish_until_received(
-    publisher: &impl Publisher<Payload = ruststream::Take, Options = ()>,
-    subscriber: &mut zeromq::SubSocket,
+    publisher: &impl Publisher<Payload = Take, Options = ()>,
+    receiver: &Socket,
+    name: &'static str,
     payload_sent: &'static [u8],
 ) -> Option<Bytes> {
     for _ in 0..ATTEMPTS {
-        let _ = publisher
-            .publish(message("orders", payload_sent), None)
-            .await;
-        if let Ok(received) = tokio::time::timeout(WAIT / ATTEMPTS, subscriber.recv()).await {
-            return payload(&received.expect("the subscriber reads it"));
+        publisher
+            .publish(message(name, payload_sent), None)
+            .await
+            .expect("a publish to a restarting peer does not fail");
+        if let Ok(received) = tokio::time::timeout(WAIT / ATTEMPTS, receiver.recv()).await {
+            return payload(&received.expect("the peer reads it"));
         }
     }
     None
 }
 
-/// A fan-out publisher that dials a subscriber keeps reaching it after the subscriber restarts:
-/// the socket reports the peer gone, the publisher drops it, and the next publish dials again.
+/// A queue publisher that dials a sink reaches it again after the sink restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dialing_queue_publisher_reaches_a_restarted_sink() {
+    let address = fixed_port();
+    let sink = peer(SocketType::Pull, &address).await;
+    let connected = ZmqQueue::new(ZmqEndpoint::connect(address.clone()))
+        .connect()
+        .await
+        .expect("the queue connects");
+    let publisher = connected.publisher();
+    assert_eq!(
+        publish_until_received(&publisher, &sink, "jobs", b"before")
+            .await
+            .as_deref(),
+        Some(&b"before"[..]),
+    );
+
+    sink.close().await.expect("the sink closes");
+    let sink = peer(SocketType::Pull, &address).await;
+
+    assert_eq!(
+        publish_until_received(&publisher, &sink, "jobs", b"after")
+            .await
+            .as_deref(),
+        Some(&b"after"[..]),
+        "the publisher reaches the restarted sink",
+    );
+}
+
+/// A fan-out publisher that dials a subscriber reaches it again after the subscriber restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dialing_fanout_publisher_reaches_a_restarted_subscriber() {
     let address = fixed_port();
-    let mut subscriber = zeromq::SubSocket::new();
-    subscriber
-        .bind(&address)
-        .await
-        .expect("the subscriber binds");
-    subscriber
-        .subscribe("orders")
-        .await
-        .expect("the subscriber subscribes");
+    let subscriber = peer(SocketType::Sub, &address).await;
     let connected = ZmqFanout::new(ZmqEndpoint::connect(address.clone()))
         .connect()
         .await
         .expect("the fan-out connects");
     let publisher = connected.publisher();
     assert_eq!(
-        publish_until_received(&publisher, &mut subscriber, b"before")
+        publish_until_received(&publisher, &subscriber, "orders", b"before")
             .await
             .as_deref(),
         Some(&b"before"[..]),
     );
 
-    // Closed rather than dropped: a drop stops the listener in the background, and binding the
-    // address again before that is refused.
-    let errors = subscriber.close().await;
-    assert!(errors.is_empty(), "the subscriber closes: {errors:?}");
-    let mut subscriber = zeromq::SubSocket::new();
-    subscriber
-        .bind(&address)
-        .await
-        .expect("the subscriber binds again");
-    subscriber
-        .subscribe("orders")
-        .await
-        .expect("the subscriber subscribes again");
+    subscriber.close().await.expect("the subscriber closes");
+    let subscriber = peer(SocketType::Sub, &address).await;
 
     assert_eq!(
-        publish_until_received(&publisher, &mut subscriber, b"after")
+        publish_until_received(&publisher, &subscriber, "orders", b"after")
             .await
             .as_deref(),
         Some(&b"after"[..]),
-        "the publisher dials the restarted subscriber",
+        "the publisher reaches the restarted subscriber",
     );
 }
