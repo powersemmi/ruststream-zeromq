@@ -116,7 +116,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::Stream;
 use futures::lock::Mutex;
-use omq_tokio::{Message, MessagePool, Socket, SocketType};
+use omq_tokio::{Message, Socket, SocketType};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::{
@@ -129,8 +129,7 @@ use tokio::sync::OnceCell;
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
 use crate::common::{
-    DEFAULT_READ_AHEAD, DeliveryReceiver, FRAME_TABLE, Lifecycle, POOLED_TABLES, Read,
-    SharedLifecycle, WireSubscriber, send,
+    DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Read, SharedLifecycle, WireSubscriber, send,
 };
 use crate::endpoint::{Endpoint, EndpointRole, Side, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frame, Frames, Pattern};
@@ -866,9 +865,6 @@ pub(crate) fn read_request<Env: Envelope>(
 pub struct ZmqRpcPublisher<Env = Frames> {
     cell: Arc<OnceCell<RpcShared>>,
     envelope: Env,
-    /// The frame tables of the replies and requests this publisher sends, reused once the client
-    /// has written them.
-    pool: MessagePool,
 }
 
 impl<Env> fmt::Debug for ZmqRpcPublisher<Env> {
@@ -882,7 +878,6 @@ impl<Env> ZmqRpcPublisher<Env> {
         Self {
             cell: Arc::clone(cell),
             envelope,
-            pool: MessagePool::new(POOLED_TABLES, FRAME_TABLE),
         }
     }
 
@@ -953,7 +948,6 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
             name,
             Some(Bytes::from(identity)),
             ("reply", &headers, payload.freeze()),
-            &self.pool,
         )?;
         match router {
             ReplyRoute::Router(router) => {
@@ -1009,7 +1003,7 @@ impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
                 endpoint: address.clone(),
                 source: crate::error::box_err(e),
             })?;
-        let (name, request, correlation) = stamped(&self.envelope, msg, &self.pool)?;
+        let (name, request, correlation) = stamped(&self.envelope, msg)?;
         let exchange = async {
             send(&dealer, Side::Connect, name, request).await?;
             loop {
@@ -1037,7 +1031,6 @@ impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
 fn stamped<'a, Env: Envelope>(
     envelope: &Env,
     msg: OutgoingMessage<'a, BytesMut>,
-    pool: &MessagePool,
 ) -> Result<(&'a str, Message, Option<String>), ZmqError> {
     let correlation = Env::CARRIES_HEADERS.then(|| {
         msg.headers()
@@ -1054,7 +1047,6 @@ fn stamped<'a, Env: Envelope>(
         name,
         None,
         (name, &headers, payload.freeze()),
-        pool,
     )?;
     Ok((name, request, correlation))
 }
@@ -1073,7 +1065,7 @@ async fn request_in_process<Env: Envelope>(
     msg: OutgoingMessage<'_, BytesMut>,
     timeout: Duration,
 ) -> Result<ZmqMessage<Env>, ZmqError> {
-    let (name, request, correlation) = stamped(envelope, msg, &MessagePool::new(0, 0))?;
+    let (name, request, correlation) = stamped(envelope, msg)?;
     let local = lifecycle.local_listener().is_some();
     in_process::request(
         envelope,

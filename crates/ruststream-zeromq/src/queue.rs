@@ -77,7 +77,7 @@ use std::sync::atomic::Ordering;
 
 use futures::Stream;
 use futures::lock::Mutex;
-use omq_tokio::{Message, MessagePool, SocketType};
+use omq_tokio::{Message, SocketType};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::{
@@ -91,9 +91,8 @@ use tokio::sync::OnceCell;
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
 use crate::common::{
-    BATCH_MAX_WAIT, DEFAULT_READ_AHEAD, DeliveryReceiver, FRAME_TABLE, Lifecycle, Outlet,
-    OwnListener, POOLED_TABLES, Sender, SharedLifecycle, Unsent, WireSubscriber, dials_the_sender,
-    returns_to_subscription, send,
+    BATCH_MAX_WAIT, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Outlet, OwnListener, Sender,
+    SharedLifecycle, Unsent, WireSubscriber, dials_the_sender, returns_to_subscription, send,
 };
 use crate::endpoint::{Bind, Connect, Endpoint, EndpointRole, Side, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frames, Opens, Pattern};
@@ -679,9 +678,6 @@ pub struct ZmqQueuePublisher<Env = Frames> {
     cell: Arc<OnceCell<SharedLifecycle>>,
     push: Arc<Mutex<Option<Attached>>>,
     envelope: Env,
-    /// The frame tables of the messages this publisher sends, reused once the client has
-    /// written them.
-    pool: MessagePool,
 }
 
 /// A PUSH socket, and the subscription of this service it reaches when it dialed one.
@@ -771,7 +767,6 @@ impl<Env: Envelope> ZmqQueuePublisher<Env> {
             cell: Arc::clone(cell),
             push: Arc::new(Mutex::new(None)),
             envelope,
-            pool: MessagePool::new(POOLED_TABLES, FRAME_TABLE),
         }
     }
 
@@ -874,7 +869,6 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
             name,
             None,
             (name, &headers, payload.freeze()),
-            &self.pool,
         )?;
         let sent = attached.send(&self.envelope, name, frames).await;
         sent.map_err(|unsent| {

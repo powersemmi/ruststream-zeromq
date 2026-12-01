@@ -79,12 +79,12 @@
       "name": "PUSH/PULL on the loopback, JSON decode into a small struct, ack each",
       "messages": 1000,
       "framework": {
-        "instructions": 4708.0,
+        "instructions": 4711.6,
         "allocations": 1.0
       },
       "cold": {
-        "instructions": 462764,
-        "allocations": 388
+        "instructions": 445256,
+        "allocations": 322
       },
       "gated": true
     },
@@ -92,12 +92,12 @@
       "name": "DEALER/ROUTER on the loopback, answered to the requesting peer",
       "messages": 1000,
       "framework": {
-        "instructions": 15377.6,
+        "instructions": 15088.8,
         "allocations": 12.0
       },
       "cold": {
-        "instructions": 325898,
-        "allocations": 379
+        "instructions": 290233,
+        "allocations": 245
       },
       "gated": true
     },
@@ -105,12 +105,12 @@
       "name": "PUSH/PULL on the loopback, in batches of 64 assembled on the client",
       "messages": 1000,
       "framework": {
-        "instructions": 4678.4,
+        "instructions": 4680.3,
         "allocations": 1.0
       },
       "cold": {
-        "instructions": 469968,
-        "allocations": 393
+        "instructions": 452716,
+        "allocations": 327
       },
       "gated": true
     }

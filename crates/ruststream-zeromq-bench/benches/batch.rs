@@ -33,11 +33,11 @@ fn app(messages: usize) -> Pending {
     common::queue(messages, |b| b.include(consume.batch(nonzero!(64))))
 }
 
-// Four runs counted 2422 blocks over 2000 deliveries every time, 393 of them cold: one allocation
+// Four runs counted 2356 blocks over 2000 deliveries every time, 327 of them cold: one allocation
 // a delivery, the client's frame table, and a few a batch. The floor is the count plus 0.1
-// percent, 2425, stated as 1.016 blocks per delivery over a cold 393; one more allocation per
+// percent, 2359, stated as 1.016 blocks per delivery over a cold 327; one more allocation per
 // delivery would exceed it by 2000.
-#[library_benchmark(config = common::config_every(1_016, 1_000, 393))]
+#[library_benchmark(config = common::config_every(1_016, 1_000, 327))]
 #[bench::first(app(1))]
 #[bench::base(app(MESSAGES))]
 #[bench::twice(app(2 * MESSAGES))]

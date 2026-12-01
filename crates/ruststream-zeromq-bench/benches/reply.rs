@@ -75,10 +75,10 @@ fn app(messages: usize) -> Pending {
     })
 }
 
-// Four runs counted 24397 blocks over 2000 requests every time, 379 of them cold. The floor is
-// the count plus 0.1 percent, 24423, stated as 12.022 blocks per request over a cold 379; one more
+// Four runs counted 24263 blocks over 2000 requests every time, 245 of them cold. The floor is
+// the count plus 0.1 percent, 24289, stated as 12.022 blocks per request over a cold 245; one more
 // allocation per request would exceed it by 2000.
-#[library_benchmark(config = common::config_every(12_022, 1_000, 379))]
+#[library_benchmark(config = common::config_every(12_022, 1_000, 245))]
 #[bench::first(app(1))]
 #[bench::base(app(MESSAGES))]
 #[bench::twice(app(2 * MESSAGES))]

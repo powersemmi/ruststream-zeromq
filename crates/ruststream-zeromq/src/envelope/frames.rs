@@ -24,6 +24,9 @@
 use bytes::Bytes;
 use ruststream::HeaderMap;
 
+use omq_tokio::message::MAX_INLINE_PAYLOAD;
+use omq_tokio::{Message, Payload};
+
 use super::{Envelope, Frame, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
 use crate::error::ZmqError;
 
@@ -114,6 +117,38 @@ impl Envelope for Frames {
         frames.push(headers);
         frames.push(payload);
         Ok(())
+    }
+}
+
+/// The message [`Frames::seal`] writes, built straight into the client's frames: the name and a
+/// short header frame are held inline and the payload is taken as it is, so the publish copies
+/// nothing beyond the name and allocates no frame of its own.
+pub(crate) fn message(
+    front: Option<Bytes>,
+    name: &str,
+    headers: &HeaderMap,
+    payload: Bytes,
+) -> Result<Message, SealError> {
+    let headers = if headers.is_empty() {
+        Payload::new()
+    } else {
+        compact(encode_headers(headers).map_err(SealError::new)?)
+    };
+    Ok(Message::multipart_payloads(
+        front.map(compact).into_iter().chain([
+            Payload::from_slice(name.as_bytes()),
+            headers,
+            compact(payload),
+        ]),
+    ))
+}
+
+/// A frame as the client keeps it: inline when it fits, the buffer itself otherwise.
+fn compact(bytes: Bytes) -> Payload {
+    if bytes.len() <= MAX_INLINE_PAYLOAD {
+        Payload::from_slice(&bytes)
+    } else {
+        Payload::from_bytes(bytes)
     }
 }
 

@@ -67,7 +67,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use futures::lock::Mutex;
-use omq_tokio::{MessagePool, SocketType};
+use omq_tokio::SocketType;
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::{
@@ -80,8 +80,8 @@ use tokio::sync::OnceCell;
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
 use crate::common::{
-    DEFAULT_READ_AHEAD, DeliveryReceiver, FRAME_TABLE, Lifecycle, Outlet, OwnListener, PEER_WINDOW,
-    POOLED_TABLES, SendTarget, Sender, SharedLifecycle, attach_to, dials_the_sender, send,
+    DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Outlet, OwnListener, PEER_WINDOW, SendTarget,
+    Sender, SharedLifecycle, attach_to, dials_the_sender, send,
 };
 use crate::endpoint::{Bind, Connect, Endpoint, EndpointRole, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frames, Opens, Pattern};
@@ -526,9 +526,6 @@ pub struct ZmqFanoutPublisher<Env = Frames> {
     // attach and against a subscription that takes the endpoint back, and this one's uncontended
     // lock and unlock are a pair of atomics where tokio's semaphore also takes its waiter list.
     socket: Arc<Mutex<Option<Sender<Outlet>>>>,
-    /// The frame tables of the messages this publisher sends, reused once the client has
-    /// written them.
-    pool: MessagePool,
 }
 
 impl<Env: Envelope> ZmqFanoutPublisher<Env> {
@@ -537,7 +534,6 @@ impl<Env: Envelope> ZmqFanoutPublisher<Env> {
             cell: Arc::clone(cell),
             envelope,
             socket: Arc::new(Mutex::new(None)),
-            pool: MessagePool::new(POOLED_TABLES, FRAME_TABLE),
         }
     }
 
@@ -628,7 +624,6 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
             name,
             None,
             (name, &headers, payload.freeze()),
-            &self.pool,
         )?;
         match guard.as_ref().expect("the loop leaves an attached socket") {
             // A PUB socket takes a message no subscriber matches and drops it, as the pattern

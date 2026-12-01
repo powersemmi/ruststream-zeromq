@@ -71,8 +71,8 @@ Instructions come from callgrind and allocations from DHAT. A scenario runs over
 1000, then 2000. The difference between the last two is the steady cost of a message, and the
 single message is the cold start.
 
-Across four runs of one binary, consume and batch gave the same instruction count, and reply
-agreed within a twentieth of a percent: how the peer reads answers depends on timing. The
+Across four runs of one binary, consume and batch agreed within half a percent, and reply within
+three percent: how the peer reads answers and when a batch closes depend on timing. The
 allocation counts were the same on every run. A run against a saved baseline fails on
 two percent more instructions in a scenario. Allocations are held to a floor each scenario
 declares, on every run.

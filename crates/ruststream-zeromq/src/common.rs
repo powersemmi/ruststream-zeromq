@@ -40,13 +40,6 @@ pub(crate) const BATCH_MAX_WAIT: Duration = Duration::from_millis(20);
 /// names another bound: the receive high-water mark `ZeroMQ` itself gives a socket.
 pub(crate) const DEFAULT_READ_AHEAD: NonZeroUsize = nonzero!(1000_usize);
 
-/// How many frame tables a publisher keeps for the messages it sends; a publisher with more
-/// messages queued than this takes a fresh table for the rest.
-pub(crate) const POOLED_TABLES: usize = 64;
-
-/// The frames a table holds: the largest built-in layout and the identity frame of a reply.
-pub(crate) const FRAME_TABLE: usize = 4;
-
 /// A socket of `kind` on the broker's context, with the options every socket of this crate takes:
 /// a receive queue of `read_ahead` messages per peer, a PUB that waits for a slow subscriber
 /// instead of dropping its messages, a ROUTER that reports an answer to a peer that has gone, and

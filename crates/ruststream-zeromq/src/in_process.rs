@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use omq_tokio::{Message as WireMessage, MessagePool};
+use omq_tokio::Message as WireMessage;
 #[cfg(feature = "cbor")]
 use ruststream::codec::CborCodec;
 #[cfg(feature = "json")]
@@ -387,7 +387,6 @@ fn foreign<Env: Envelope>(
             message.headers(),
             Bytes::copy_from_slice(message.payload()),
         ),
-        &MessagePool::new(0, 0),
     )
     .unwrap_or_else(|err| {
         // The one layout with a frame a peer writes by hand; the check runs once per injected
@@ -677,7 +676,6 @@ mod tests {
             "orders",
             None,
             ("orders", &HeaderMap::new(), Bytes::from_static(b"x")),
-            &MessagePool::new(0, 0),
         )
         .expect("frames");
         let pending = request(

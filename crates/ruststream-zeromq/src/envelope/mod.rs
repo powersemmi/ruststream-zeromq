@@ -14,10 +14,11 @@ mod framed;
 pub(crate) mod frames;
 mod noop;
 
+use std::any::TypeId;
 use std::cell::RefCell;
 
 use bytes::Bytes;
-use omq_tokio::{Message, MessagePool};
+use omq_tokio::Message;
 use ruststream::{BytesMut, HeaderMap, OutgoingMessage, PublishMessageError};
 
 use crate::common::{Read, Unsent};
@@ -605,7 +606,7 @@ impl<Env: Envelope> Read for Opens<Env> {
 /// addresses it with a frame of its own (the peer identity a ROUTER routes a reply by).
 ///
 /// The envelope writes into a list this thread keeps for it, so a publish allocates no list of
-/// its own, and the client's message takes its frame table from `pool`. The payload becomes a
+/// its own. The payload becomes a
 /// frame as it is: this crate's publishers declare `Take`, so the buffer the framework wrote
 /// arrives here and the frame is made of it.
 pub(crate) fn write<Env: Envelope>(
@@ -614,9 +615,14 @@ pub(crate) fn write<Env: Envelope>(
     destination: &str,
     front: Option<Bytes>,
     message: (&str, &HeaderMap, Bytes),
-    pool: &MessagePool,
 ) -> Result<Message, ZmqError> {
     let (name, headers, payload) = message;
+    // The crate's default layout writes the client's frames directly. A constant of the
+    // monomorphized function, so the other envelopes compile to the general path alone.
+    if TypeId::of::<Env>() == TypeId::of::<Frames>() {
+        return frames::message(front, name, headers, payload)
+            .map_err(|refused| refused.against(destination));
+    }
     let seal = |frames: &mut Vec<Bytes>| {
         frames.extend(front);
         envelope
@@ -628,7 +634,7 @@ pub(crate) fn write<Env: Envelope>(
                 reason: format!("the {} envelope wrote no frame", Env::NAME),
             });
         }
-        Ok(pool.multipart(frames.drain(..)))
+        Ok(Message::multipart(frames.drain(..)))
     };
     SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
         Ok(mut frames) => {
