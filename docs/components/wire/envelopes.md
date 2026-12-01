@@ -47,7 +47,7 @@ A publish through it that carries a header fails with [`ZmqError::Send`](../brok
 A retry copy carries the framework's retry counter in a header, so `retry_after` needs an envelope with headers.
 On DEALER/ROUTER a request read through `NoOp` still carries the `reply-to` address of the peer that asked, and a requester takes the first answer on its DEALER, with no `correlation-id`.
 
-An envelope of your own implements [`Envelope`](api:ruststream_zeromq::envelope::Envelope): `open` reads the frames a socket received, `headers` reads the headers out of what `open` kept, and `seal` writes a message.
+An envelope of your own implements [`Envelope`](api:ruststream_zeromq::envelope::Envelope): `open` reads the frames a socket received (`ReceivedFrames`: `pop_front()` gives a `Frame`, read as `&[u8]` and sliced without copying, `to_bytes()` on demand) and returns `Opened::new(name, head, payload)`, where `Name::new(frame)?` checks that the name is UTF-8, `headers` reads the headers out of what `open` kept, and `seal` writes a message.
 The test harness runs a broker in process by its type, so a test registers a broker on your envelope once: `ruststream::register_testable_broker!(ZmqFanout<Bind, Spaced>);`.
 
 The generated [AsyncAPI](../asyncapi/index.md) document names the envelope on each server and on each message a publish position writes, with the media type of the `Framed` document.

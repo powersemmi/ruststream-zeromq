@@ -20,7 +20,7 @@ export const words = {
   "publishers": ["Publishers attach:", "bind side at startup,", "dial side on first publish"],
   "flag": ["Marked closed,", "nothing to flush"],
   "afterShutdown": ["A publisher that outlives the connection answers", "ZmqError::NotConnected, never a silent success"],
-  "dropped": ["A dropped subscription stops its task", "and frees the endpoint it bound"],
+  "dropped": ["A dropped subscription closes its socket", "and frees the endpoint it bound"],
   "connect": "connect(self)",
   "shutdown": "shutdown(self)"
 };
@@ -48,14 +48,13 @@ the sending end of the pattern, so from then on a publish through the same broke
 before it dials.
 
 A service that only consumes attaches no publisher socket. A publisher on the bind side attaches
-its own at startup, one that dials on its first publish, and a send retries for up to five seconds while the connection to its peer
-finishes the handshake.
+its own at startup, one that dials on its first publish, and a send before the peer is up is
+queued to it and delivered when it appears.
 
 [Shutdown](../components/broker/shutdown.md) marks the connection closed and returns. Nothing is
 buffered in this crate, so nothing is flushed, and the closed form carries no report. A publisher
 handed out earlier answers [`ZmqError::NotConnected`](../components/broker/errors.md) from then
 on.
 
-A subscription stops when the runtime drops it. Dropping it stops the task that reads its socket,
-since a receive on a socket with no peer never returns by itself. A subscription that bound its
+A subscription stops when the runtime drops it. Dropping it closes the socket it reads. A subscription that bound its
 endpoint frees it at that moment, so a new one can bind the same address.

@@ -11,9 +11,9 @@ import TabItem from '@theme/TabItem';
 
 [`read_ahead`](api:ruststream_zeromq::queue::ZmqQueue::read_ahead) bounds how many deliveries a subscription reads ahead of its handler, 1000 by default; past it the sender waits.
 
-A subscription reads its socket on a task of its own and hands the deliveries to its handler through a buffer.
-`read_ahead` sets the size of that buffer, counted in deliveries.
-When the buffer is full, the subscription stops reading.
+A subscription's socket keeps the messages it received for the handler in a queue per peer.
+`read_ahead` sets the size of that queue, counted in messages: the socket's receive high-water mark.
+When a peer's queue is full, the client stops reading that peer.
 The socket buffers fill in turn, and the peer's send waits until the handler catches up.
 So a slow handler slows its sender down, and the memory of this process stays bounded.
 On PUB/SUB the waiting sender is the PUB socket, held back by its slowest matching subscriber, as [Backpressure](../../architecture/backpressure.md) draws.

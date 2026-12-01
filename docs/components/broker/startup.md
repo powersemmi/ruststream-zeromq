@@ -16,11 +16,10 @@ An address that is neither `tcp://` nor `ipc://` fails startup with [`ZmqError::
 
 Each subscription opens its own socket as the runtime opens the subscription.
 A subscription on a [bound](./endpoint/bind.md) endpoint binds it, and a port another process holds fails startup with [`ZmqError::Endpoint`](./errors.md), naming the address.
-A subscription that [dials](./endpoint/connect.md) waits for its peer to listen.
-The ZeroMQ client retries the connection for up to 30 seconds, then the start fails with `ZmqError::Endpoint`, naming the address.
-A [publisher](../publishing/index.md) on the bind side attaches its socket at startup, so it listens before its first publish; a publisher that dials attaches on its first publish, the same way.
+A subscription that [dials](./endpoint/connect.md) opens at once, before its peer listens, and the client dials in the background until the peer is up.
+A [publisher](../publishing/index.md) on the bind side attaches its socket at startup, so it listens before its first publish; a publisher that dials attaches on its first publish, and what it sends before its peer is up waits in the queue to that peer.
 
-The sockets attach, and their drivers run, on the runtime the broker connected on.
+The sockets attach on the runtime the broker connected on.
 So a handler that runs on threads of its own, mounted with `threads(n)`, publishes through the same sockets as every other handler.
 
 [Running in production](../../guides/production.md) covers the order in which services start.

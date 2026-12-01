@@ -12,12 +12,12 @@ import TabItem from '@theme/TabItem';
 [`ZmqError`](api:ruststream_zeromq::ZmqError) is the one error type of the crate: endpoint, send, receive, wire, request timeout, not connected, invalid.
 
 Each variant names the step that failed.
-The ZeroMQ client's own error is the `source` of `Endpoint`, so the client's types stay out of the crate's API.
+The omq.rs client's own error is the `source` of `Endpoint`, so the client's types stay out of the crate's API.
 
 | Variant | When |
 |---|---|
-| `Endpoint` | a socket could not bind or dial its address, such as a port another process holds at [startup](./startup.md), or a peer that did not listen within 30 seconds |
-| `Send` | a message could not leave: a publish its own subscription would receive back, a publish to a peer that only sends, an answer to a requester that has gone, a [header](../wire/headers.md) the text frame cannot carry, or no peer within five seconds |
+| `Endpoint` | a socket could not bind or dial its address, such as a port another process holds at [startup](./startup.md), or an address the client refuses |
+| `Send` | a message could not leave: a publish its own subscription would receive back, a publish to a peer that only sends, an answer to a peer that has gone ("no route to peer"), a [header](../wire/headers.md) the text frame cannot carry, or, on the bind side, no peer within five seconds |
 | `Receive` | an open subscription failed to receive |
 | `Wire` | a peer sent frames that do not follow the [wire layout](../wire/index.md) |
 | `RequestTimeout` | a [request](../request-reply/index.md) got no answer within its timeout |

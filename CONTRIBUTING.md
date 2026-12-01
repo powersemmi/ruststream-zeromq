@@ -53,7 +53,7 @@ loopback sockets: the two peers of a ZeroMQ exchange talk to each other directly
 started first. The loopback sockets are the live side of every contract check that compares a
 live transport with the in-process one.
 
-`just bench` measures what this crate and the framework's runtime cost over the raw `zeromq`
+`just bench` measures what this crate and the framework's runtime cost over the raw `omq-tokio`
 sockets and rewrites `docs/benchmarks/results.json`. It takes minutes and wants the machine to
 itself. `just bench-code` counts what a message costs in this crate's code, in instructions and
 allocations, on the production broker over the loopback, and rewrites the code table of the same
