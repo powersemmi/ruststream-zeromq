@@ -102,8 +102,8 @@ ROUTER 套接字知道每个请求来自哪个对端。
 这就是 [ZeroMQ 指南](https://zguide.zeromq.org/docs/chapter4/#Client-Side-Reliability-Lazy-Pirate-Pattern)中的 Lazy Pirate 模式，由框架负责计数。
 超时的请求可能已经到达了应答方，因此请求必须可以安全地发送两次。
 
-`request` 和回复发布都不是取消安全的。
-处理器通过请求的超时来放弃，而不是通过 `select!` 分支（[取消](../components/publishing/cancellation.md)）。
+请求、回复和其他每一次发布都可以安全地取消（[取消](../components/publishing/cancellation.md)）。
+处理器通过请求的超时来限定请求。
 
 ## 测试 {/* #testing */}
 
