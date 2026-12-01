@@ -15,7 +15,7 @@ export const words = {
   "core": "RustStream 核心",
   "runtime": ["运行时：分发、编解码器、重试，", "在客户端组装的批"],
   "crate": "ruststream-zeromq",
-  "subscriptions": ["订阅：读取", "自己的套接字，", "每个对端一个队列，深度为 read_ahead"],
+  "subscriptions": ["订阅：", "读取自己的套接字，", "每个对端 read_ahead 条"],
   "publishers": ["发布者：一个套接字，", "绑定端在启动时接入，", "拨号端在第一次发布时接入"],
   "brokers": ["ZmqQueue、ZmqFanout、", "ZmqRpc"],
   "lifecycle": ["共享状态：", "端点、已绑定的", "监听器、关闭标记"],

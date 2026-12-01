@@ -15,7 +15,7 @@ export const words = {
   "core": "Ядро RustStream",
   "runtime": ["Рантайм: диспетчеризация, кодеки, повторы,", "пакеты, собранные на стороне клиента"],
   "crate": "ruststream-zeromq",
-  "subscriptions": ["Подписка: читает", "свой сокет, очередь", "на узел глубиной read_ahead"],
+  "subscriptions": ["Подписка:", "читает свой сокет,", "read_ahead на узел"],
   "publishers": ["Издатель: сокет", "bind: при старте", "dial: при отправке"],
   "brokers": ["ZmqQueue, ZmqFanout,", "ZmqRpc"],
   "lifecycle": ["Разделяемое состояние:", "конечная точка,", "слушатель, закрытие"],

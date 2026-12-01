@@ -1,7 +1,7 @@
 ---
 title: 路径
 sidebar_position: 4
-description: "一条 ZeroMQ 消息穿过 RustStream 服务的路径：套接字、接收队列、处理器、回复的帧和发送。"
+description: "一条 ZeroMQ 消息穿过 RustStream 服务的路径：接收队列、订阅、处理器、回复的帧和发送。"
 ---
 
 import {Diagram} from '@site/src/components/Diagrams';
@@ -24,7 +24,7 @@ export const words = {
 
 # 路径
 
-一条 ZeroMQ 消息穿过 RustStream 服务的路径：套接字、接收队列、处理器、回复的帧和发送。
+一条 ZeroMQ 消息穿过 RustStream 服务的路径：接收队列、订阅、处理器、回复的帧和发送。
 
 <Diagram name="path" words={words} />
 
