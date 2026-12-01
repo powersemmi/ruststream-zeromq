@@ -14,7 +14,7 @@ export const words = {
   "driver": ["Subscription", "hands one message on"],
   "channel": ["Receive queue", "read_ahead per peer"],
   "handler": ["Handler", "or workers(n) lanes"],
-  "full": ["The queue is full: the client", "stops reading that peer"],
+  "full": ["The queue is full:", "the client stops", "reading that peer"],
   "fills": ["The buffers fill, and", "the TCP window closes"],
   "waits": ["The peer's send", "waits for room"],
   "pub": ["On PUB/SUB the PUB waits for its slowest matching", "subscriber; a message no filter matches is dropped"]
