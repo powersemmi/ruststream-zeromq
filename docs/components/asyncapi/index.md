@@ -1,6 +1,6 @@
 ---
 title: AsyncAPI
-description: "With asyncapi the document says ZeroMQ: protocol zeromq, ZMTP 3.0, and the crate's facts under the x-ruststream-zeromq extension."
+description: "With asyncapi the document says ZeroMQ: protocol zeromq, ZMTP 3.1, and the crate's facts under the x-ruststream-zeromq extension."
 ---
 
 import Tabs from '@theme/Tabs';
@@ -8,7 +8,7 @@ import TabItem from '@theme/TabItem';
 
 # AsyncAPI
 
-With the `asyncapi` feature the document says ZeroMQ: protocol `zeromq`, ZMTP `3.0`, and the crate's facts under the `x-ruststream-zeromq` extension.
+With the `asyncapi` feature the document says ZeroMQ: protocol `zeromq`, ZMTP `3.1`, and the crate's facts under the `x-ruststream-zeromq` extension.
 
 The core builds the AsyncAPI document from the app, before anything connects.
 The specification has no ZeroMQ binding, and its binding keys are a closed list.

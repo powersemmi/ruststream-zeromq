@@ -100,8 +100,8 @@ A request that gets no answer in `ASK_TIMEOUT` fails with [`ZmqError::RequestTim
 This is the Lazy Pirate pattern of the [ZeroMQ guide](https://zguide.zeromq.org/docs/chapter4/#Client-Side-Reliability-Lazy-Pirate-Pattern), with the framework keeping the count.
 A request that timed out may still have reached the responder, so a request must be safe to send twice.
 
-Neither `request` nor a reply publish is safe to cancel.
-A handler gives up through the request's timeout, not through a `select!` arm ([Cancellation](../components/publishing/cancellation.md)).
+A request, a reply and every other publish are safe to cancel ([Cancellation](../components/publishing/cancellation.md)).
+A handler bounds a request through its timeout.
 
 ## Testing
 

@@ -16,13 +16,13 @@ A handler bounds its slot `Out<impl RequestReply>`, and the mount site binds `Zm
 The request goes to the broker directly, past the slot's transforms and the app's publish layers.
 
 Each request opens a DEALER socket of its own and dials the broker's endpoint, with the frames [Identity frame](../wire/identity.md) shows.
-The dial waits as long as the timeout allows, ten seconds at most, and a failed dial returns [`ZmqError::Endpoint`](../broker/errors.md).
+The dial returns at once, and the request is queued to the broker's endpoint until its peer is up; an address the client refuses returns [`ZmqError::Endpoint`](../broker/errors.md).
 The request carries a `correlation-id` header: the one the caller set, or a fresh one.
 The DEALER keeps reading until an answer carries the same id, and the call returns that answer as a [`ZmqMessage`](api:ruststream_zeromq::ZmqMessage), which the handler decodes.
 With no matching answer within the timeout, the call returns `ZmqError::RequestTimeout`.
 The [responder](./responders.md) on the other side copies the id onto its answer.
 
-The timeout is the way to give up on a request: dropping the call closes its DEALER, as [Cancellation](../publishing/cancellation.md) describes.
+The timeout is the way to give up on a request: dropping the call closes its DEALER and sends nothing more, as [Cancellation](../publishing/cancellation.md) describes.
 After shutdown a request returns `ZmqError::NotConnected`.
 
 [Request and reply](../../guides/request-reply.md) asks a scoring service about each order from inside a handler.

@@ -1,7 +1,7 @@
 ---
 sidebar_position: 1
 title: Server
-description: "The server reports the coordinate without scheme or credentials, the transport, the side this service takes and ZMTP 3.0."
+description: "The server reports the coordinate without scheme or credentials, the transport, the side this service takes and ZMTP 3.1."
 ---
 
 import Tabs from '@theme/Tabs';
@@ -9,12 +9,12 @@ import TabItem from '@theme/TabItem';
 
 # Server
 
-The server reports the coordinate without scheme or credentials, the transport, the side this service takes and ZMTP `3.0`.
+The server reports the coordinate without scheme or credentials, the transport, the side this service takes and ZMTP `3.1`.
 
 A broker registered with `with_broker_labeled` is a server of the document, under its label.
 Its `host` is the endpoint's address without the scheme, such as `0.0.0.0:5557`; an `ipc://` endpoint reports its socket path whole.
 User information in the address stays out of it, because the document is published and shared.
-The `protocol` is `zeromq`, and `protocolVersion` is `3.0`, the ZMTP version the client greets every peer with.
+The `protocol` is `zeromq`, and `protocolVersion` is `3.1`, the ZMTP version the client greets every peer with.
 
 The `x-ruststream-zeromq` extension of the server holds three fields.
 `transport` is `tcp` or `ipc`.

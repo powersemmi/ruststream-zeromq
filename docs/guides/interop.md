@@ -124,8 +124,8 @@ Bytes the peer framed itself pass through untouched in a `#[derive(Outgoing, Ser
 
 ## Versions and security
 
-The client greets every peer with ZMTP 3.0.
-libzmq 4 speaks ZMTP 3.1 and accepts a 3.0 peer, and the `zeromq` client is tested against libzmq.
+The client greets every peer with ZMTP 3.1, and speaks 3.0 to a peer that greets with it.
+libzmq 4 speaks ZMTP 3.1, and the client, [omq.rs](https://docs.rs/omq-tokio), is tested against libzmq.
 The handshake uses the NULL mechanism, so a peer joins without credentials.
 Traffic is plain: [Running in production](production.md) covers where to run it.
 
@@ -140,5 +140,5 @@ A responder's reply channel points at the `reply-to` header instead of an addres
 
 The in-process test pushes a job as a peer would and checks the announcement published on `jobs.done`.
 The second test runs the service over real sockets with `TestApp::start_live`.
-A raw `zeromq` DEALER plays the foreign peer: it composes the request frames by hand and checks the three frames of the answer.
+A raw DEALER of the client plays the foreign peer: it composes the request frames by hand and checks the three frames of the answer.
 The responder binds a socket path of the test's own, so parallel runs never meet.
