@@ -10,7 +10,7 @@ export const words = {
   "title": "A ZMTP connection opening, then one message of this crate as its three frames",
   "text": "The diagram as text",
   "connection": "ZMTP connection, both peers",
-  "greeting": ["Greeting", "signature, version 3.0, NULL mechanism"],
+  "greeting": ["Greeting", "signature, version 3.1, NULL mechanism"],
   "ready": ["READY command", "Socket-Type, and Identity when the socket has one"],
   "messages": ["Messages", "frames, each but the last flagged MORE"],
   "message": "One message of this crate",
@@ -49,7 +49,7 @@ this crate's message is three frames: name, headers, payload.
 <Diagram name="frames" words={words} />
 
 ZMTP is the protocol under every ZeroMQ socket. Both peers send a greeting with the protocol
-version and the security mechanism. The `zeromq` client greets with version 3.0 and the NULL
+version and the security mechanism. The client greets with version 3.1 (3.0 to a peer that greets with it) and the NULL
 mechanism, which neither authenticates nor encrypts. Then each peer sends a READY command with
 its socket type, and a pair of types that do not belong together ends the connection there.
 
@@ -84,5 +84,5 @@ reach only the request that asked. The request carries a `correlation-id` header
 caller set one, and the reply that carries the same id resolves it. The
 [identity frame](../../components/wire/identity.md) page lists the headers.
 
-The protocol is [ZMTP 3.0](https://rfc.zeromq.org/spec/23/), and the identity envelope is the
+The protocol is [ZMTP 3.1](https://rfc.zeromq.org/spec/37/), and the identity envelope is the
 [request-reply pattern](https://rfc.zeromq.org/spec/28/)'s.

@@ -54,26 +54,24 @@ The side is part of the broker's type, so the deployment chooses the address and
 ## Startup order
 
 A subscription that binds opens its port at startup, and a port another process holds fails the start with [`ZmqError::Endpoint`](../components/broker/startup.md).
-A subscription that dials waits for its peer to listen.
-The client retries the connection for up to 30 seconds, then the start fails with `ZmqError::Endpoint`, naming the address.
-So a service that dials may start before the peer it dials, as long as the peer listens within that window.
+A subscription that dials opens before its peer listens, and the client dials in the background until the peer is up.
+So a service that dials may start before the peer it dials.
 
 A publisher on the bind side listens from the moment the service starts, so a peer that dials it connects before the first message.
-A publisher that dials attaches on its first publish.
-A send with no peer attached retries for five seconds, then fails with [`ZmqError::Send`](../components/broker/errors.md), naming the destination.
+A publisher that dials attaches on its first publish, and a message sent before its peer is up is queued to the peer, up to the high-water mark of 1000 messages, and delivered when the peer appears.
+A send on the bind side with no peer attached fails after five seconds with [`ZmqError::Send`](../components/broker/errors.md), naming the destination.
 
 ## Peer restarts
 
-A publisher that dials its peer dials again once that peer has gone, and reaches it when it is back.
-A queue publisher learns of the loss from a failed send: the message sent into the dead connection is lost, the next publish returns [`ZmqError::Send`](../components/broker/errors.md), and the one after it dials anew.
-A fan-out publisher learns of it from its socket and dials on its next publish.
-A fan-out subscription that dials is dialed again by the client.
-A subscription that dials a PUSH peer keeps the connection it opened, so after that peer restarts it receives nothing until the service restarts too.
+The client dials a lost peer again by itself, for every socket.
+A publisher that dials, a queue or a fan-out, reaches a restarted peer with no failed publish in between.
+A subscription that dials, PULL or SUB, receives from a restarted peer again.
+A message the dying connection had already taken goes with it.
 
 ## Read-ahead and back-pressure
 
 A subscription reads at most [`read_ahead`](../components/subscriptions/read-ahead.md) deliveries ahead of its handler, 1000 by default.
-Past that bound it stops reading, the socket buffers fill, and the sender waits.
+Past that bound the client stops reading that peer, the socket buffers fill, and the sender waits.
 So a slow handler slows the sender down instead of growing the memory of the service.
 On PUB/SUB the waiting sender is the publisher, held back by its slowest matching subscriber.
 The bound is set per broker, here from `ZMQ_READ_AHEAD`.
@@ -88,8 +86,8 @@ The generated AsyncAPI document reports each endpoint's host and port without cr
 
 On shutdown the service stops its subscriptions and closes its sockets.
 A publisher handed out earlier then fails with [`ZmqError::NotConnected`](../components/broker/shutdown.md) instead of sending into nothing.
-A queue publish is safe to cancel.
-A fan-out publish, a reply and a request are not, so give up through a timeout, not a `select!` arm ([Cancellation](../components/publishing/cancellation.md)).
+A socket that is closed still delivers what it accepted.
+Every publish is safe to cancel ([Cancellation](../components/publishing/cancellation.md)); a request is bounded by its timeout.
 
 ## Testing the configuration
 

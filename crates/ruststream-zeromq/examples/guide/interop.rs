@@ -120,11 +120,11 @@ mod tests {
     use std::{env, fs, process};
 
     use bytes::Bytes;
+    use omq_tokio::{Context, Message, Options, SocketType};
     use ruststream::testing::TestApp;
     use ruststream_zeromq::prelude::*;
     use serde::{Deserialize, Serialize};
     use tokio::time::timeout;
-    use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
     use super::{Job, app, service};
 
@@ -177,24 +177,27 @@ mod tests {
         let tb = TestApp::start_live(service("tcp://127.0.0.1:0", "tcp://127.0.0.1:0", &scoring))
             .await?;
 
-        let mut dealer = DealerSocket::new();
+        let dealer = Context::current().socket(SocketType::Dealer, Options::default());
         dealer.connect(&scoring).await?;
-        let mut request = ZmqMessage::from("score");
-        request.push_back(Bytes::from_static(b"correlation-id: 42"));
-        request.push_back(Bytes::from_static(br#"{"customer":3,"amount_cents":1250}"#));
-        dealer.send(request).await?;
+        dealer
+            .send(Message::multipart([
+                Bytes::from_static(b"score"),
+                Bytes::from_static(b"correlation-id: 42"),
+                Bytes::from_static(br#"{"customer":3,"amount_cents":1250}"#),
+            ]))
+            .await?;
         let answer = timeout(Duration::from_secs(10), dealer.recv()).await??;
 
-        let frames: Vec<&[u8]> = answer.iter().map(Bytes::as_ref).collect();
+        let frames: Vec<Bytes> = answer.iter().collect();
         assert_eq!(frames.len(), 3, "the answer is three frames: {frames:?}");
-        assert_eq!(frames[0], b"reply");
+        assert_eq!(frames[0].as_ref(), b"reply");
         assert!(
-            String::from_utf8_lossy(frames[1]).contains("correlation-id: 42"),
+            String::from_utf8_lossy(&frames[1]).contains("correlation-id: 42"),
             "the answer carries the request's correlation-id: {frames:?}",
         );
-        assert_eq!(frames[2], br#"{"customer":3,"approved":true}"#);
+        assert_eq!(frames[2].as_ref(), br#"{"customer":3,"approved":true}"#);
 
-        dealer.close().await;
+        dealer.close().await?;
         tb.shutdown().await?;
         let _ = fs::remove_file(path);
         Ok(())

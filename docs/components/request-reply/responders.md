@@ -23,7 +23,7 @@ It copies `reply-to` into the destination and `correlation-id` into the answer's
 The answer type derives `Outgoing` without a name: a position offers the naming right only where the type declares no destination.
 The name in `reply("reply")` is the fallback that the [document](../asyncapi/reply-address.md) reports.
 
-An answer whose requester has gone is refused with `ZmqError::Send`, naming the reply address: the ROUTER holds no peer under that identity.
+An answer whose requester has gone is refused with `ZmqError::Send`, naming the reply address: its reason is "no route to peer", because the ROUTER holds no peer under that identity.
 A responder addresses no retry copies of its own, so every responder mount names where they go with [`.out_retry(Publish).to("..")`](../settlement/out-retry.md).
 
 [Request and reply](../../guides/request-reply.md) builds a scoring responder with this transform.

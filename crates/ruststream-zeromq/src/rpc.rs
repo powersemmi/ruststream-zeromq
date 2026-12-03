@@ -116,6 +116,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::Stream;
 use futures::lock::Mutex;
+use omq_tokio::{Message, Socket, SocketType};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::{
@@ -124,20 +125,15 @@ use ruststream::{
     Publisher, RequestReply, ServerSpec, Str, Subscribe, Subscriber, Take,
 };
 use tokio::sync::OnceCell;
-use zeromq::prelude::*;
-use zeromq::util::PeerIdentity;
-use zeromq::{DealerSocket, RouterSendHalf, RouterSocket, SocketOptions};
 
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
-#[cfg(feature = "testing")]
-use crate::common::DeliveryReceiver;
 use crate::common::{
-    DEFAULT_READ_AHEAD, DriverHandle, Lifecycle, SharedLifecycle, WireSubscriber, delivery_channel,
-    send_with_retry,
+    DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Read, SharedLifecycle, Waits, WireSubscriber,
+    send,
 };
 use crate::endpoint::{Endpoint, EndpointRole, ZmqEndpoint};
-use crate::envelope::{self, Envelope, Enveloped, Frames, Pattern};
+use crate::envelope::{self, Envelope, Enveloped, Frame, Frames, Pattern};
 use crate::error::ZmqError;
 #[cfg(feature = "testing")]
 use crate::in_process::{self, Bus};
@@ -278,13 +274,13 @@ pub(crate) struct RpcShared {
 enum ReplyRoute {
     /// The responder's ROUTER send half; empty between a responder closing and the next one
     /// opening.
-    Router(Arc<Mutex<Option<RouterSendHalf>>>),
+    Router(Arc<Mutex<Option<Socket>>>),
     #[cfg(feature = "testing")]
     InProcess(Arc<Bus>),
 }
 
 #[cfg(not(feature = "testing"))]
-const _: () = assert!(size_of::<ReplyRoute>() == size_of::<Arc<Mutex<Option<RouterSendHalf>>>>());
+const _: () = assert!(size_of::<ReplyRoute>() == size_of::<Arc<Mutex<Option<Socket>>>>());
 
 impl fmt::Debug for RpcShared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -517,10 +513,7 @@ impl<Env: Envelope> ZmqRpc<Env> {
     /// A publisher sharing this pattern's state; buildable before `connect`.
     #[must_use]
     pub fn publisher(&self) -> ZmqRpcPublisher<Env> {
-        ZmqRpcPublisher {
-            cell: Arc::clone(&self.cell),
-            envelope: self.envelope.clone(),
-        }
+        ZmqRpcPublisher::new(&self.cell, self.envelope.clone())
     }
 }
 
@@ -604,10 +597,7 @@ impl<Env: Envelope> ConnectedZmqRpc<Env> {
     /// A publisher from the connected form.
     #[must_use]
     pub fn publisher(&self) -> ZmqRpcPublisher<Env> {
-        ZmqRpcPublisher {
-            cell: Arc::clone(&self.cell),
-            envelope: self.envelope.clone(),
-        }
+        ZmqRpcPublisher::new(&self.cell, self.envelope.clone())
     }
 }
 
@@ -633,7 +623,7 @@ impl<Env: Envelope> ConnectedBroker for ConnectedZmqRpc<Env> {
 /// [`ZmqFanout`](crate::ZmqFanout)) instead, and answer requests one at a time.
 pub struct ZmqRpcSubscriber<Env: Envelope = Frames> {
     name: String,
-    inner: WireSubscriber<ZmqRequest<Env>>,
+    inner: WireSubscriber<Requests<Env>>,
 }
 
 impl<Env: Envelope> fmt::Debug for ZmqRpcSubscriber<Env> {
@@ -682,72 +672,64 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
             return Ok(ZmqRpcSubscriber {
                 name: name.to_owned(),
                 inner: WireSubscriber {
-                    rx: DeliveryReceiver::InProcess(rx),
-                    _driver: DriverHandle::InProcess(registration, slot),
+                    rx: DeliveryReceiver::InProcess {
+                        rx,
+                        registration,
+                        _slot: slot,
+                    },
                 },
             });
         }
         let lifecycle = Arc::clone(&self.shared.lifecycle);
         let subscription = name.to_owned();
+        let read_ahead = self.read_ahead;
         let (socket, slot) = self
             .shared
             .lifecycle
             .on_runtime(async move {
-                let mut socket = RouterSocket::new();
-                let slot = lifecycle
-                    .attach_receiver(&mut socket, &subscription)
-                    .await?;
+                let socket = lifecycle.socket(SocketType::Router, read_ahead);
+                let slot = lifecycle.attach_receiver(&socket, &subscription).await?;
                 Ok((socket, slot))
             })
             .await?;
-        let (send_half, mut recv_half) = socket.split();
         // One responder ROUTER per pattern instance: replies route through it. A responder that
-        // reopens after the last one closed replaces the half, inside the lock a reply takes
-        // anyway.
+        // reopens after the last one closed replaces it, inside the lock a reply takes anyway.
         let route = self
             .shared
             .router_tx
             .get_or_init(async || ReplyRoute::Router(Arc::new(Mutex::new(None))))
             .await;
         match route {
-            ReplyRoute::Router(router) => *router.lock().await = Some(send_half),
+            ReplyRoute::Router(router) => *router.lock().await = Some(socket.clone()),
             // A socket subscription never opens on a broker connected in process.
             #[cfg(feature = "testing")]
             ReplyRoute::InProcess(_) => {}
         }
-
-        let (tx, rx) = delivery_channel(self.read_ahead);
-        let envelope = self.envelope.clone();
-        let task = self.shared.lifecycle.spawn(async move {
-            loop {
-                match recv_half.recv().await {
-                    Ok(message) => {
-                        let Some(item) = read_request(&envelope, message) else {
-                            continue;
-                        };
-                        if tx.send(item).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        if tx
-                            .send(Err(ZmqError::Receive(err.to_string())))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
         Ok(ZmqRpcSubscriber {
             name: name.to_owned(),
             inner: WireSubscriber {
-                rx,
-                _driver: DriverHandle::Task(task, slot),
+                rx: DeliveryReceiver::Socket {
+                    socket,
+                    reader: Requests {
+                        envelope: self.envelope.clone(),
+                    },
+                    _slot: slot,
+                },
             },
         })
+    }
+}
+
+/// The reader of a responder's ROUTER: each message is a request behind its peer's identity.
+pub(crate) struct Requests<Env> {
+    envelope: Env,
+}
+
+impl<Env: Envelope> Read for Requests<Env> {
+    type Item = ZmqRequest<Env>;
+
+    fn read(&self, frames: Message) -> Option<Result<ZmqRequest<Env>, ZmqError>> {
+        read_request(&self.envelope, frames)
     }
 }
 
@@ -756,10 +738,9 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
 /// with no identity frame is skipped.
 pub(crate) fn read_request<Env: Envelope>(
     envelope: &Env,
-    message: zeromq::ZmqMessage,
+    mut frames: Message,
 ) -> Option<Result<ZmqRequest<Env>, ZmqError>> {
-    let mut frames = message.into_vecdeque();
-    let identity = frames.pop_front()?;
+    let identity = Frame::from(frames.pop_front_payload()?);
     if frames.is_empty() {
         return Some(Err(ZmqError::Wire(
             "a request needs a frame behind the peer identity".into(),
@@ -894,6 +875,13 @@ impl<Env> fmt::Debug for ZmqRpcPublisher<Env> {
 }
 
 impl<Env> ZmqRpcPublisher<Env> {
+    fn new(cell: &Arc<OnceCell<RpcShared>>, envelope: Env) -> Self {
+        Self {
+            cell: Arc::clone(cell),
+            envelope,
+        }
+    }
+
     fn shared(&self) -> Result<&RpcShared, ZmqError> {
         let shared = self.cell.get().ok_or(ZmqError::NotConnected)?;
         shared.lifecycle.ensure_open()?;
@@ -917,9 +905,8 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
 
     /// # Cancel safety
     ///
-    /// Not cancel-safe. Dropping the future can leave the reply half-handed to the ROUTER, and the
-    /// requester then waits out its timeout. Answer from a task of its own rather than inside a
-    /// `select!` arm.
+    /// Cancel-safe. The ROUTER takes an answer whole or not at all, so a publish dropped while it
+    /// waits sends nothing, and the requester waits out its timeout.
     async fn publish<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
@@ -965,21 +952,18 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
         )?;
         match router {
             ReplyRoute::Router(router) => {
-                let mut guard = router.lock().await;
-                let Some(half) = guard.as_mut() else {
+                let guard = router.lock().await;
+                let Some(socket) = guard.as_ref() else {
                     return Err(PublishMessageError::new(ZmqError::Send {
                         name: name.to_owned(),
                         reason: "no responder subscription is attached".to_owned(),
                     }));
                 };
-                let sent = half.send(message).await;
+                // A ROUTER with room takes the answer at once; the connect side's rule is the one
+                // that applies, since the peer an answer goes to is attached already.
+                let sent = send(socket, Waits::ForRoom, name, message).await;
                 drop(guard);
-                sent.map_err(|e| {
-                    PublishMessageError::new(ZmqError::Send {
-                        name: name.to_owned(),
-                        reason: e.to_string(),
-                    })
-                })
+                sent.map_err(|unsent| PublishMessageError::new(unsent.error))
             }
             #[cfg(feature = "testing")]
             ReplyRoute::InProcess(bus) => Ok(bus.reply(&self.envelope, name, message)?),
@@ -992,9 +976,9 @@ impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
 
     /// # Cancel safety
     ///
-    /// Not cancel-safe. Dropping the future closes the DEALER this request was issued on, so an
-    /// answer already in flight is lost, and the request itself may have reached the responder
-    /// already. Give up through `timeout` rather than by cancelling.
+    /// Cancel-safe in that nothing outlives it: dropping the future closes the DEALER this request
+    /// was issued on. The request may have reached the responder already, and an answer then
+    /// reaches no one, so bound a request with `timeout` rather than by cancelling.
     async fn request(
         &self,
         msg: OutgoingMessage<'_, BytesMut>,
@@ -1008,30 +992,27 @@ impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
         let address = shared.lifecycle.send_target().address().to_owned();
 
         // One DEALER per request: simple and correct; a shared correlated link is a later
-        // optimisation. The identity is random, so replies route to this request alone.
-        let mut options = SocketOptions::default();
-        options.peer_identity(PeerIdentity::new());
-        options.connect_timeout(timeout.min(Duration::from_secs(10)));
-        let mut dealer = DealerSocket::with_options(options);
+        // optimisation. The ROUTER gives each DEALER an identity of its own, so replies route to
+        // this request alone.
+        let dealer = shared
+            .lifecycle
+            .socket(SocketType::Dealer, DEFAULT_READ_AHEAD);
         dealer
-            .connect(&address)
+            .connect(address.as_str())
             .await
             .map_err(|e| ZmqError::Endpoint {
                 endpoint: address.clone(),
                 source: crate::error::box_err(e),
             })?;
-
         let (name, request, correlation) = stamped(&self.envelope, msg)?;
-        send_with_retry(&mut dealer, name, request).await?;
-
         let exchange = async {
+            send(&dealer, Waits::ForRoom, name, request).await?;
             loop {
                 let reply = dealer
                     .recv()
                     .await
                     .map_err(|e| ZmqError::Receive(e.to_string()))?;
-                let reply =
-                    envelope::read(&self.envelope, Pattern::DealerRouter, reply.into_vecdeque())?;
+                let reply = envelope::read(&self.envelope, Pattern::DealerRouter, reply)?;
                 if answers(&reply, correlation.as_deref()) {
                     return Ok(reply);
                 }
@@ -1051,7 +1032,7 @@ impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
 fn stamped<'a, Env: Envelope>(
     envelope: &Env,
     msg: OutgoingMessage<'a, BytesMut>,
-) -> Result<(&'a str, zeromq::ZmqMessage, Option<String>), ZmqError> {
+) -> Result<(&'a str, Message, Option<String>), ZmqError> {
     let correlation = Env::CARRIES_HEADERS.then(|| {
         msg.headers()
             .correlation_id()
@@ -1261,10 +1242,7 @@ where
         self,
         connected: &ConnectedZmqRpc<BrokerEnv>,
     ) -> impl Future<Output = Result<Self::Live, PairError>> {
-        ready(Ok(ZmqRpcPublisher {
-            cell: Arc::clone(&connected.cell),
-            envelope: self.envelope,
-        }))
+        ready(Ok(ZmqRpcPublisher::new(&connected.cell, self.envelope)))
     }
 
     #[cfg(feature = "asyncapi")]

@@ -75,10 +75,10 @@ fn app(messages: usize) -> Pending {
     })
 }
 
-// Three runs counted 36694 blocks over 2000 requests every time. The floor is that count plus 0.1
-// percent, 36731, stated as 18.043 blocks per request; one more allocation per request would
-// exceed it by 2000.
-#[library_benchmark(config = common::config_every(18_043, 1_000, 645))]
+// Four runs counted 24263 blocks over 2000 requests every time, 245 of them cold. The floor is
+// the count plus 0.1 percent, 24289, stated as 12.022 blocks per request over a cold 245; one more
+// allocation per request would exceed it by 2000.
+#[library_benchmark(config = common::config_every(12_022, 1_000, 245))]
 #[bench::first(app(1))]
 #[bench::base(app(MESSAGES))]
 #[bench::twice(app(2 * MESSAGES))]

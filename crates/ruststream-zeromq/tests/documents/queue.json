@@ -3,7 +3,7 @@
     "jobs": {
       "host": "worker:5555",
       "protocol": "zeromq",
-      "protocolVersion": "3.0",
+      "protocolVersion": "3.1",
       "bindings": {
         "x-ruststream-zeromq": {
           "transport": "tcp",

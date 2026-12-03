@@ -56,13 +56,13 @@ LOCK = REPO / "Cargo.lock"
 # machine facts, so they are stated here next to the recipe rather than sniffed.
 FEATURES = "ruststream-zeromq default (none), ruststream macros,json"
 RUSTFLAGS = "none (the recipe clears RUSTFLAGS, so the numbers are not tied to this CPU)"
-# The `zeromq` crate has no high-water mark and no send or receive buffer setting: `SocketOptions`
-# carries a peer identity and a connect timeout and nothing else. Both halves therefore open their
-# sockets with the defaults, and what bounds the queue is the transport's own buffer.
+# Both halves open omq-tokio sockets with the client's defaults (a high-water mark of 1000
+# messages), and the raw receiving socket takes a receive high-water mark equal to this crate's
+# default read-ahead, so the two loops queue the same amount.
 TRANSPORT = (
     "none: ZeroMQ has no broker, so the peer is a PUSH socket in the same process, "
-    "over tcp:// on the loopback and over ipc://, with default socket options "
-    "(the zeromq crate exposes no high-water mark)"
+    "over tcp:// on the loopback and over ipc://, with omq-tokio's default socket options "
+    "(a high-water mark of 1000 messages on each side)"
 )
 
 

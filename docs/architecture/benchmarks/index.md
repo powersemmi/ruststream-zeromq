@@ -1,6 +1,6 @@
 ---
 title: Benchmarks
-description: "What ruststream-zeromq costs on every message: throughput against the raw zeromq client, and instructions and allocations of its code."
+description: "What ruststream-zeromq costs on every message: throughput against the raw omq-tokio client, and instructions and allocations of its code."
 ---
 
 import {Environment, MovedSections, Results} from '@site/src/components/Benchmarks';
@@ -12,12 +12,12 @@ export const machine = {"cpu": "Processor", "architecture": "Architecture", "cpu
 
 # Benchmarks
 
-What `ruststream-zeromq` costs on every message: throughput against the raw `zeromq` client, and
-instructions and allocations of its code.
+What `ruststream-zeromq` costs on every message: throughput against the raw `omq-tokio` client,
+and instructions and allocations of its code.
 
 ## Against a raw client
 
-The first chart runs each scenario three ways over real sockets. `Raw client` drives `zeromq`
+The first chart runs each scenario three ways over real sockets. `Raw client` drives `omq-tokio`
 sockets directly. `Broker crate` drives this crate's subscription with a loop of its own and no
 runtime. `RustStream` is the service a user writes, a `#[subscriber]` handler in an app. The first
 gap is what this crate costs over the client it wraps, and the second is what the runtime adds on
@@ -40,8 +40,8 @@ as [Methodology](methodology.md#a-peer-in-the-same-process) explains.
 The second chart counts what one message costs on the service's thread: instructions under
 callgrind and allocations under DHAT, in the steady state. Each scenario is a service on the
 production broker, bound to a port on the loopback, with a peer on a thread of its own. The count
-includes the framework's dispatch, this crate's code and the `zeromq` client's framing on that
-thread. The peer's thread and the kernel are not counted. `Cold start` is what starting the
+includes the framework's dispatch, this crate's code and the `omq-tokio` client's framing and I/O, which
+run on that thread. The peer's thread and the kernel are not counted. `Cold start` is what starting the
 service, accepting the peer's connection and taking the first message cost once.
 
 ## Results

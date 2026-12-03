@@ -33,11 +33,9 @@ msgpack = ["ruststream/msgpack"]
 
 [dependencies]
 ruststream = { workspace = true, default-features = false }
-zeromq.workspace = true
+omq-tokio.workspace = true
 bytes.workspace = true
 futures.workspace = true
-aliasable.workspace = true
-selfie.workspace = true
 serde = { version = "1.0.196", features = ["derive"] }
 # `Framed<JsonCodec>` embeds a JSON payload as it is written (`RawValue`) and carries other bytes
 # as base64, the way CloudEvents' JSON format does.
@@ -48,9 +46,6 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-# The client's socket traits are `#[async_trait]`, so a stand-in socket a test drives is written
-# with the same macro.
-async-trait = "0.1"
 ruststream = { workspace = true, features = [
     "asyncapi",
     "conformance",

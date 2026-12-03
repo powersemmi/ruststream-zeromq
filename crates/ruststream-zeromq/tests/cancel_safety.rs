@@ -1,21 +1,19 @@
 //! What a publish that is dropped mid-send leaves behind, over real sockets on the loopback.
 //!
 //! A send waits while the peer applies back-pressure, and a caller may give up on it (a
-//! `select!` arm that loses, a timeout). The publisher has to stay usable afterwards: the next
-//! publish reaches the peer once the peer reads again, after the message whose publish was
-//! dropped.
+//! `select!` arm that loses, a timeout). The client takes a message whole or not at all, so the
+//! dropped publish sends nothing, and the publisher stays usable: the next publish reaches the
+//! peer once the peer reads again, after every message published before the dropped one.
 
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use bytes::Bytes;
 use futures::poll;
+use omq_tokio::{Context, Options, SocketType};
 use ruststream::{Broker, BytesMut, OutgoingMessage, Publisher};
 use ruststream_zeromq::{ZmqEndpoint, ZmqQueue};
 use tokio::sync::mpsc;
-use zeromq::PullSocket;
-use zeromq::prelude::*;
 
 /// A guard against a hang, never a synchronization point: every wait below ends on an event.
 const GUARD: Duration = Duration::from_secs(30);
@@ -29,7 +27,7 @@ const FILL_LIMIT: usize = 4096;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_dropped_under_back_pressure_leaves_the_publisher_usable() {
     // The peer is a PULL socket of its own, so the test decides when it reads.
-    let mut peer = PullSocket::new();
+    let peer = Context::current().socket(SocketType::Pull, Options::default());
     let address = peer
         .bind("tcp://127.0.0.1:0")
         .await
@@ -55,7 +53,7 @@ async fn a_publish_dropped_under_back_pressure_leaves_the_publisher_usable() {
         .await
         .expect("the first message arrives")
         .expect("the peer receives");
-    assert_eq!(first.get(2).map(Bytes::as_ref), Some(&b"first"[..]));
+    assert_eq!(first.part_slice(2), Some(&b"first"[..]));
 
     // The peer stops reading. Publish until a send cannot complete, then drop it mid-send.
     let bulk = vec![0_u8; BULK];
@@ -81,7 +79,7 @@ async fn a_publish_dropped_under_back_pressure_leaves_the_publisher_usable() {
     let (tx, mut received) = mpsc::unbounded_channel();
     let reader = tokio::spawn(async move {
         while let Ok(message) = peer.recv().await {
-            if tx.send(message.get(2).cloned()).is_err() {
+            if tx.send(message.part_bytes(2)).is_err() {
                 break;
             }
         }
@@ -97,7 +95,7 @@ async fn a_publish_dropped_under_back_pressure_leaves_the_publisher_usable() {
     .expect("the publish after a dropped one does not hang")
     .expect("the publish after a dropped one leaves");
 
-    // Every bulk message arrives, the dropped one included, and then the last one.
+    // Every bulk message published before the dropped one arrives, and then the last one.
     let bulk_before_last = tokio::time::timeout(GUARD, async {
         let mut bulk = 0;
         while let Some(payload) = received.recv().await {
@@ -112,8 +110,9 @@ async fn a_publish_dropped_under_back_pressure_leaves_the_publisher_usable() {
     .expect("the peer drains what was sent");
     assert_eq!(
         bulk_before_last,
-        Some(attempted),
-        "the message published after the dropped one reaches the peer, after every bulk message",
+        Some(attempted - 1),
+        "the dropped publish sent nothing, and the message published after it reaches the peer \
+         after every bulk message before it",
     );
     reader.abort();
 }

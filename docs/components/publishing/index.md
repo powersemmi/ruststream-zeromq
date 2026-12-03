@@ -1,6 +1,6 @@
 ---
 title: Publishing
-description: "Each pattern's Publish sends the three frames and nothing else; a send waits up to five seconds for a peer."
+description: "Each pattern's Publish sends the three frames and nothing else; a send waits for room in the peer's queue."
 ---
 
 import Tabs from '@theme/Tabs';
@@ -8,7 +8,7 @@ import TabItem from '@theme/TabItem';
 
 # Publishing
 
-Each pattern's `Publish` sends the three frames and nothing else; a send waits up to five seconds for a peer.
+Each pattern's `Publish` sends the three frames and nothing else; a send waits for room in the peer's queue.
 
 Each pattern ships one publish policy: [`ZmqQueuePublish`](api:ruststream_zeromq::queue::ZmqQueuePublish), [`ZmqFanoutPublish`](api:ruststream_zeromq::fanout::ZmqFanoutPublish) and [`ZmqRpcPublish`](api:ruststream_zeromq::rpc::ZmqRpcPublish).
 The pattern's [prelude](../broker/prelude.md) offers it as `Publish`, and the crate prelude offers all three under their own names.
@@ -24,15 +24,16 @@ A ZMTP send takes the frames and nothing else, so every publisher declares `Opti
 A handler body therefore imports `ruststream::prelude::*` alone and bounds its publisher with the capability it needs.
 
 A publisher on the bind side attaches its socket when the service starts, so a peer that dials it connects before the first message.
-A publisher that dials attaches on its first publish and waits for a peer.
-When no peer has completed the handshake within five seconds, the publish fails with [`ZmqError::Send`](../broker/errors.md), "no connected peer", and the error carries the message back whole.
-The window is a constant of the crate.
+Each peer's send queue is bounded by the client's high-water mark, 1000 messages, and a publish waits while every peer's queue is full.
+A publisher that dials attaches on its first publish, and a message sent before its peer is up is queued to the peer and delivered when it appears.
+On the bind side, a publish with no peer fails after five seconds with [`ZmqError::Send`](../broker/errors.md), "no connected peer", and the error carries the message back whole.
+The window is a constant of the crate, and a publish into a queue with room never looks at the clock.
 
 Who receives the message is the pattern's rule.
 On [`ZmqQueue`](../broker/zmq-queue.md) one peer takes it, in turn.
-On [`ZmqFanout`](../broker/zmq-fanout.md) every subscriber whose filter is a prefix of the name takes a copy, and a message no subscriber matches is dropped without an error.
+On [`ZmqFanout`](../broker/zmq-fanout.md) every subscriber whose filter is a prefix of the name takes a copy, a PUB waits for its slowest matching subscriber, and a message no subscriber matches is dropped without an error.
 On [`ZmqRpc`](../broker/zmq-rpc.md) the publisher sends [replies](../request-reply/responders.md) only, and a request goes through [`request`](../request-reply/index.md).
-A publish is one send of one message, and a queue publish is safe to cancel, as [Cancellation](./cancellation.md) describes.
+A publish is one send of one message, and every publish is safe to cancel, as [Cancellation](./cancellation.md) describes.
 
 ## Example
 

@@ -11,15 +11,15 @@ yanked = "deny"
 ignore = []
 
 [licenses]
-# Apache-2.0/MIT-compatible permissive licenses only.
+# Apache-2.0/MIT-compatible permissive licenses only (ISC is MIT-equivalent).
 allow = [
     "Apache-2.0",
     "MIT",
+    # omq-tokio, omq-proto and the small crates they own (fanring, yring).
+    "ISC",
     # unicode-ident is (MIT OR Apache-2.0) AND Unicode-3.0; the Unicode license
     # only covers the embedded character tables and is permissive.
     "Unicode-3.0",
-    # win_uds (the implementation's Windows IPC shim) is public-domain Unlicense.
-    "Unlicense",
     # assert_no_alloc, the failing allocator of the core's no-heap test leg, reached through the
     # framework's `testing` feature; permissive.
     "BSD-1-Clause",

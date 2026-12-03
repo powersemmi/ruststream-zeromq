@@ -9,21 +9,23 @@
 //! [envelopes]: https://powersemmi.github.io/ruststream-zeromq/latest/components/wire/envelopes/
 //! [wire]: https://powersemmi.github.io/ruststream-zeromq/latest/components/wire/
 
+mod frame;
 mod framed;
 pub(crate) mod frames;
 mod noop;
 
-use std::collections::VecDeque;
+use std::any::TypeId;
+use std::cell::RefCell;
 
 use bytes::Bytes;
+use omq_tokio::Message;
 use ruststream::{BytesMut, HeaderMap, OutgoingMessage, PublishMessageError};
 
-use zeromq::ZmqMessage as WireMessage;
-
-use crate::common::Unsent;
+use crate::common::{Read, Unsent};
 use crate::error::ZmqError;
 use crate::message::ZmqMessage;
 
+pub use self::frame::{Frame, NameFrame, ReceivedFrames};
 pub use self::framed::Framed;
 pub use self::frames::Frames;
 pub use self::noop::NoOp;
@@ -38,10 +40,8 @@ pub use self::noop::NoOp;
 /// An envelope of a service's own writes the name frame only where a SUB filters on it:
 ///
 /// ```
-/// use std::collections::VecDeque;
-///
 /// use ruststream::{Bytes, HeaderMap};
-/// use ruststream_zeromq::envelope::{Envelope, Opened, Pattern, SealError};
+/// use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
 /// use ruststream_zeromq::queue::prelude::*;
 /// use ruststream_zeromq::ZmqError;
 /// use serde::Deserialize;
@@ -57,14 +57,12 @@ pub use self::noop::NoOp;
 ///
 ///     const CARRIES_HEADERS: bool = false;
 ///
-///     fn open(&self, pattern: Pattern, mut frames: VecDeque<Bytes>) -> Result<Opened<()>, ZmqError> {
+///     fn open(&self, pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
 ///         let name = match (pattern, frames.len()) {
-///             (Pattern::PubSub, 2) => frames.pop_front().unwrap_or_default(),
-///             _ => Bytes::new(),
+///             (Pattern::PubSub, 2) => NameFrame::new(frames.pop_front().unwrap_or_default())?,
+///             _ => NameFrame::default(),
 ///         };
-///         let name = String::from_utf8(name.to_vec())
-///             .map_err(|_| ZmqError::Wire("the name frame must be UTF-8".into()))?;
-///         let payload = frames.pop_back().unwrap_or_default();
+///         let payload = frames.last().unwrap_or_default();
 ///         Ok(Opened::new(name, (), payload))
 ///     }
 ///
@@ -129,10 +127,8 @@ pub enum Pattern {
 /// PUB sockets, opens it into the name before the space and the payload after it:
 ///
 /// ```
-/// # use std::collections::VecDeque;
-/// #
 /// # use ruststream::{Bytes, HeaderMap};
-/// # use ruststream_zeromq::envelope::{Envelope, Opened, Pattern, SealError};
+/// # use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
 /// # use ruststream_zeromq::fanout::prelude::*;
 /// # use ruststream_zeromq::ZmqError;
 /// # use serde::Deserialize;
@@ -147,14 +143,13 @@ pub enum Pattern {
 /// #     const NAME: &'static str = "spaced";
 /// #
 /// #     const CARRIES_HEADERS: bool = false;
-///     fn open(&self, _pattern: Pattern, frames: VecDeque<Bytes>) -> Result<Opened<()>, ZmqError> {
-///         let frame = frames.into_iter().next().unwrap_or_default();
+///     fn open(&self, _pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
+///         let frame = frames.pop_front().unwrap_or_default();
 ///         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
 ///             // A frame without a space is a peer's payload, with no name.
-///             return Ok(Opened::new("", (), frame));
+///             return Ok(Opened::new(NameFrame::default(), (), frame));
 ///         };
-///         let name = std::str::from_utf8(&frame[..at])
-///             .map_err(|_| ZmqError::Wire("the name must be UTF-8".into()))?;
+///         let name = NameFrame::new(frame.slice(..at))?;
 ///         Ok(Opened::new(name, (), frame.slice(at + 1..)))
 ///     }
 /// #     fn headers(_head: &()) -> Result<HeaderMap, ZmqError> {
@@ -196,9 +191,9 @@ pub enum Pattern {
 /// ```
 #[derive(Debug)]
 pub struct Opened<Head> {
-    pub(crate) name: String,
+    pub(crate) name: NameFrame,
     pub(crate) head: Head,
-    pub(crate) payload: Bytes,
+    pub(crate) payload: Frame,
 }
 
 impl<Head> Opened<Head> {
@@ -211,10 +206,8 @@ impl<Head> Opened<Head> {
     /// the space and the payload after it:
     ///
     /// ```
-    /// # use std::collections::VecDeque;
-    /// #
     /// # use ruststream::{Bytes, HeaderMap};
-    /// # use ruststream_zeromq::envelope::{Envelope, Opened, Pattern, SealError};
+    /// # use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
     /// # use ruststream_zeromq::fanout::prelude::*;
     /// # use ruststream_zeromq::ZmqError;
     /// # use serde::Deserialize;
@@ -229,14 +222,13 @@ impl<Head> Opened<Head> {
     /// #     const NAME: &'static str = "spaced";
     /// #
     /// #     const CARRIES_HEADERS: bool = false;
-    ///     fn open(&self, _pattern: Pattern, frames: VecDeque<Bytes>) -> Result<Opened<()>, ZmqError> {
-    ///         let frame = frames.into_iter().next().unwrap_or_default();
+    ///     fn open(&self, _pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
+    ///         let frame = frames.pop_front().unwrap_or_default();
     ///         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
     ///             // A frame without a space is a peer's payload, with no name.
-    ///             return Ok(Opened::new("", (), frame));
+    ///             return Ok(Opened::new(NameFrame::default(), (), frame));
     ///         };
-    ///         let name = std::str::from_utf8(&frame[..at])
-    ///             .map_err(|_| ZmqError::Wire("the name must be UTF-8".into()))?;
+    ///         let name = NameFrame::new(frame.slice(..at))?;
     ///         Ok(Opened::new(name, (), frame.slice(at + 1..)))
     ///     }
     /// #     fn headers(_head: &()) -> Result<HeaderMap, ZmqError> {
@@ -277,9 +269,9 @@ impl<Head> Opened<Head> {
     /// # }
     /// ```
     #[must_use]
-    pub fn new(name: impl Into<String>, head: Head, payload: Bytes) -> Self {
+    pub fn new(name: NameFrame, head: Head, payload: Frame) -> Self {
         Self {
-            name: name.into(),
+            name,
             head,
             payload,
         }
@@ -297,10 +289,8 @@ impl<Head> Opened<Head> {
 /// and refuses one rather than drop it:
 ///
 /// ```
-/// # use std::collections::VecDeque;
-/// #
 /// # use ruststream::{Bytes, HeaderMap};
-/// # use ruststream_zeromq::envelope::{Envelope, Opened, Pattern, SealError};
+/// # use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
 /// # use ruststream_zeromq::fanout::prelude::*;
 /// # use ruststream_zeromq::ZmqError;
 /// # use serde::Deserialize;
@@ -315,14 +305,13 @@ impl<Head> Opened<Head> {
 /// #     const NAME: &'static str = "spaced";
 /// #
 /// #     const CARRIES_HEADERS: bool = false;
-/// #     fn open(&self, _pattern: Pattern, frames: VecDeque<Bytes>) -> Result<Opened<()>, ZmqError> {
-/// #         let frame = frames.into_iter().next().unwrap_or_default();
+/// #     fn open(&self, _pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
+/// #         let frame = frames.pop_front().unwrap_or_default();
 /// #         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
 /// #             // A frame without a space is a peer's payload, with no name.
-/// #             return Ok(Opened::new("", (), frame));
+/// #             return Ok(Opened::new(NameFrame::default(), (), frame));
 /// #         };
-/// #         let name = std::str::from_utf8(&frame[..at])
-/// #             .map_err(|_| ZmqError::Wire("the name must be UTF-8".into()))?;
+/// #         let name = NameFrame::new(frame.slice(..at))?;
 /// #         Ok(Opened::new(name, (), frame.slice(at + 1..)))
 /// #     }
 /// #     fn headers(_head: &()) -> Result<HeaderMap, ZmqError> {
@@ -374,10 +363,8 @@ impl SealError {
     /// An envelope that writes a message as one `name payload` frame refuses a header:
     ///
     /// ```
-    /// # use std::collections::VecDeque;
-    /// #
     /// # use ruststream::{Bytes, HeaderMap};
-    /// # use ruststream_zeromq::envelope::{Envelope, Opened, Pattern, SealError};
+    /// # use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
     /// # use ruststream_zeromq::fanout::prelude::*;
     /// # use ruststream_zeromq::ZmqError;
     /// # use serde::Deserialize;
@@ -392,14 +379,13 @@ impl SealError {
     /// #     const NAME: &'static str = "spaced";
     /// #
     /// #     const CARRIES_HEADERS: bool = false;
-    /// #     fn open(&self, _pattern: Pattern, frames: VecDeque<Bytes>) -> Result<Opened<()>, ZmqError> {
-    /// #         let frame = frames.into_iter().next().unwrap_or_default();
+    /// #     fn open(&self, _pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
+    /// #         let frame = frames.pop_front().unwrap_or_default();
     /// #         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
     /// #             // A frame without a space is a peer's payload, with no name.
-    /// #             return Ok(Opened::new("", (), frame));
+    /// #             return Ok(Opened::new(NameFrame::default(), (), frame));
     /// #         };
-    /// #         let name = std::str::from_utf8(&frame[..at])
-    /// #             .map_err(|_| ZmqError::Wire("the name must be UTF-8".into()))?;
+    /// #         let name = NameFrame::new(frame.slice(..at))?;
     /// #         Ok(Opened::new(name, (), frame.slice(at + 1..)))
     /// #     }
     /// #     fn headers(_head: &()) -> Result<HeaderMap, ZmqError> {
@@ -474,10 +460,8 @@ impl SealError {
 /// hand-written PUB sockets, which has no place for headers:
 ///
 /// ```
-/// use std::collections::VecDeque;
-///
 /// use ruststream::{Bytes, HeaderMap};
-/// use ruststream_zeromq::envelope::{Envelope, Opened, Pattern, SealError};
+/// use ruststream_zeromq::envelope::{Envelope, NameFrame, Opened, Pattern, ReceivedFrames, SealError};
 /// use ruststream_zeromq::fanout::prelude::*;
 /// use ruststream_zeromq::ZmqError;
 /// use serde::Deserialize;
@@ -492,14 +476,13 @@ impl SealError {
 ///     const NAME: &'static str = "spaced";
 ///
 ///     const CARRIES_HEADERS: bool = false;
-///     fn open(&self, _pattern: Pattern, frames: VecDeque<Bytes>) -> Result<Opened<()>, ZmqError> {
-///         let frame = frames.into_iter().next().unwrap_or_default();
+///     fn open(&self, _pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
+///         let frame = frames.pop_front().unwrap_or_default();
 ///         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
 ///             // A frame without a space is a peer's payload, with no name.
-///             return Ok(Opened::new("", (), frame));
+///             return Ok(Opened::new(NameFrame::default(), (), frame));
 ///         };
-///         let name = std::str::from_utf8(&frame[..at])
-///             .map_err(|_| ZmqError::Wire("the name must be UTF-8".into()))?;
+///         let name = NameFrame::new(frame.slice(..at))?;
 ///         Ok(Opened::new(name, (), frame.slice(at + 1..)))
 ///     }
 ///     fn headers(_head: &()) -> Result<HeaderMap, ZmqError> {
@@ -567,7 +550,7 @@ pub trait Envelope: Clone + Send + Sync + 'static {
     fn open(
         &self,
         pattern: Pattern,
-        frames: VecDeque<Bytes>,
+        frames: ReceivedFrames,
     ) -> Result<Opened<Self::Head>, ZmqError>;
 
     /// Reads the headers out of what [`open`](Self::open) kept.
@@ -594,46 +577,80 @@ pub trait Envelope: Clone + Send + Sync + 'static {
     ) -> Result<(), SealError>;
 }
 
-/// The name frame as text.
-pub(crate) fn decode_name(frame: &[u8]) -> Result<String, ZmqError> {
-    std::str::from_utf8(frame)
-        .map(str::to_owned)
-        .map_err(|_| ZmqError::Wire("the name frame must be UTF-8".into()))
-}
-
 /// Reads a message a socket received through `envelope`.
 pub(crate) fn read<Env: Envelope>(
     envelope: &Env,
     pattern: Pattern,
-    frames: VecDeque<Bytes>,
+    frames: Message,
 ) -> Result<ZmqMessage<Env>, ZmqError> {
-    envelope.open(pattern, frames).map(ZmqMessage::new)
+    envelope
+        .open(pattern, ReceivedFrames::new(frames))
+        .map(ZmqMessage::new)
+}
+
+/// The reader of a subscription on a one-way pattern: each message opens through `envelope`.
+pub(crate) struct Opens<Env> {
+    pub(crate) envelope: Env,
+    pub(crate) pattern: Pattern,
+}
+
+impl<Env: Envelope> Read for Opens<Env> {
+    type Item = ZmqMessage<Env>;
+
+    fn read(&self, frames: Message) -> Option<Result<ZmqMessage<Env>, ZmqError>> {
+        Some(read(&self.envelope, self.pattern, frames))
+    }
 }
 
 /// Frames a message for `destination` through `envelope`, behind `front` where a pattern
 /// addresses it with a frame of its own (the peer identity a ROUTER routes a reply by).
 ///
-/// The list is reserved for the largest built-in layout once, so a message is one allocation for
-/// its frames rather than one per frame. The payload becomes a frame as it is: this crate's
-/// publishers declare `Take`, so the buffer the framework wrote arrives here and the frame is
-/// made of it.
+/// The envelope writes into a list this thread keeps for it, so a publish allocates no list of
+/// its own. The payload becomes a
+/// frame as it is: this crate's publishers declare `Take`, so the buffer the framework wrote
+/// arrives here and the frame is made of it.
 pub(crate) fn write<Env: Envelope>(
     envelope: &Env,
     pattern: Pattern,
     destination: &str,
     front: Option<Bytes>,
     message: (&str, &HeaderMap, Bytes),
-) -> Result<WireMessage, ZmqError> {
+) -> Result<Message, ZmqError> {
     let (name, headers, payload) = message;
-    let mut frames = Vec::with_capacity(LARGEST_LAYOUT + usize::from(front.is_some()));
-    frames.extend(front);
-    envelope
-        .seal(pattern, name, headers, payload, &mut frames)
-        .map_err(|refused| refused.against(destination))?;
-    WireMessage::try_from(frames).map_err(|_| ZmqError::Send {
-        name: destination.to_owned(),
-        reason: format!("the {} envelope wrote no frame", Env::NAME),
+    // The crate's default layout writes the client's frames directly. A constant of the
+    // monomorphized function, so the other envelopes compile to the general path alone.
+    if TypeId::of::<Env>() == TypeId::of::<Frames>() {
+        return frames::message(front, name, headers, payload)
+            .map_err(|refused| refused.against(destination));
+    }
+    let seal = |frames: &mut Vec<Bytes>| {
+        frames.extend(front);
+        envelope
+            .seal(pattern, name, headers, payload, frames)
+            .map_err(|refused| refused.against(destination))?;
+        if frames.is_empty() {
+            return Err(ZmqError::Send {
+                name: destination.to_owned(),
+                reason: format!("the {} envelope wrote no frame", Env::NAME),
+            });
+        }
+        Ok(Message::multipart(frames.drain(..)))
+    };
+    SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
+        Ok(mut frames) => {
+            frames.clear();
+            seal(&mut frames)
+        }
+        // An envelope that publishes from inside `seal` finds the list taken; its message gets a
+        // list of its own.
+        Err(_) => seal(&mut Vec::with_capacity(LARGEST_LAYOUT + 1)),
     })
+}
+
+thread_local! {
+    /// The list an envelope seals a message into, kept per thread so a publish reuses it.
+    static SCRATCH: RefCell<Vec<Bytes>> =
+        RefCell::new(Vec::with_capacity(LARGEST_LAYOUT + 1));
 }
 
 /// The frames of [`Frames`], the largest built-in layout.
@@ -651,7 +668,7 @@ pub(crate) fn hand_back<'msg, Env: Envelope>(
 ) -> PublishMessageError<ZmqError, OutgoingMessage<'msg, BytesMut>> {
     let opened = unsent
         .frames
-        .and_then(|frames| envelope.open(pattern, frames.into_vecdeque()).ok());
+        .and_then(|frames| envelope.open(pattern, ReceivedFrames::new(frames)).ok());
     match opened {
         Some(opened) => {
             let payload = BytesMut::from(&opened.payload[..]);

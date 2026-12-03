@@ -36,7 +36,7 @@ The broker crate has these features:
 | `testing` | the in-process mode behind `TestApp` |
 
 ZeroMQ has no server, so there is nothing to install or start.
-The crate speaks ZMTP through [zeromq](https://docs.rs/zeromq), a client written in Rust: the build needs no libzmq and no C compiler.
+The crate speaks ZMTP through [omq.rs](https://docs.rs/omq-tokio), a client written in Rust on tokio: the build needs no libzmq and no C compiler.
 Two processes talk to each other directly, over `tcp://` or over `ipc://`, a Unix socket on one host.
 
 ## The first service

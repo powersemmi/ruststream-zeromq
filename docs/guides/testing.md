@@ -82,7 +82,7 @@ A publish a bound queue would hand back to its own subscription is refused, and 
 `ack` and `nack` report `AckError::Unsupported`, as on a socket, so a handler that settles by a plain retry fails its test.
 
 Delivery channels have no bound in process.
-Back-pressure, the [`read_ahead`](../components/subscriptions/read-ahead.md) bound, late fan-out subscribers, the five-second wait for a peer and reconnection exist only on real sockets.
+Back-pressure, the [`read_ahead`](../components/subscriptions/read-ahead.md) bound, late fan-out subscribers, the five-second wait for a peer on the bind side and reconnection exist only on real sockets.
 
 ## The same test over sockets
 

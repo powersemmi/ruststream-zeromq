@@ -7,7 +7,7 @@ description: "Руководства по сервисам на ZeroMQ с rustst
 # Руководства
 
 Крейт `ruststream-zeromq` реализует брокер ZeroMQ для [RustStream](https://powersemmi.github.io/ruststream/latest/ru/).
-Он построен на клиенте [zeromq](https://docs.rs/zeromq), целиком написанном на Rust. У ZeroMQ нет
+Он построен на клиенте [omq.rs](https://docs.rs/omq-tokio), целиком написанном на Rust. У ZeroMQ нет
 сервера посередине: сервисы обмениваются сообщениями напрямую через сокеты `tcp://` и `ipc://`.
 
 Для каждого паттерна сокетов крейт предлагает свой брокер. `ZmqQueue` работает по схеме PUSH/PULL:

@@ -23,8 +23,8 @@ compares. A figure below that spread would claim a precision nobody measured, so
 
 ## The cost of the code
 
-An instruction count holds this crate's code, the runtime above it and the `zeromq` client's
-framing on the service's thread. The same count costs more time where it misses the cache, so a
+An instruction count holds this crate's code, the runtime above it and the `omq-tokio` client's
+framing and I/O on the service's thread. The same count costs more time where it misses the cache, so a
 count is not a time.
 
 Every figure is the steady state, the difference between a run of 1000 messages and one of 2000.

@@ -5,7 +5,6 @@
 //! cargo test --example manual_zmq_wire_envelopes --features testing,json
 //! ```
 
-use std::collections::VecDeque;
 use std::future::{Future, ready};
 use std::process::ExitCode;
 
@@ -16,7 +15,9 @@ use ruststream::{Bytes, HeaderMap};
 use serde::{Deserialize, Serialize};
 
 use ruststream_zeromq::ZmqError;
-use ruststream_zeromq::envelope::{Envelope, Framed, NoOp, Opened, Pattern, SealError};
+use ruststream_zeromq::envelope::{
+    Envelope, Framed, NameFrame, NoOp, Opened, Pattern, ReceivedFrames, SealError,
+};
 use ruststream_zeromq::prelude::*;
 
 // --8<-- [start:envelope]
@@ -31,14 +32,13 @@ impl Envelope for Spaced {
 
     const CARRIES_HEADERS: bool = false;
 
-    fn open(&self, _pattern: Pattern, frames: VecDeque<Bytes>) -> Result<Opened<()>, ZmqError> {
-        let frame = frames.into_iter().next().unwrap_or_default();
+    fn open(&self, _pattern: Pattern, mut frames: ReceivedFrames) -> Result<Opened<()>, ZmqError> {
+        let frame = frames.pop_front().unwrap_or_default();
         let Some(at) = frame.iter().position(|&byte| byte == b' ') else {
             // A frame without a space is a peer's payload, with no name.
-            return Ok(Opened::new("", (), frame));
+            return Ok(Opened::new(NameFrame::default(), (), frame));
         };
-        let name = std::str::from_utf8(&frame[..at])
-            .map_err(|_| ZmqError::Wire("the name must be UTF-8".into()))?;
+        let name = NameFrame::new(frame.slice(..at))?;
         Ok(Opened::new(name, (), frame.slice(at + 1..)))
     }
 

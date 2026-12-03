@@ -11,7 +11,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::StreamExt;
+use omq_tokio::{Context as Zmq, Message, Options, SocketType};
 use ruststream::runtime::{AppInfo, HandlerOutcome, PublishExt, RustStream, SubscriberSettings};
 use ruststream::{
     AckError, Broker, ConnectedBroker, HeaderMap, IncomingMessage, Outgoing, OutgoingMessage,
@@ -20,7 +22,6 @@ use ruststream::{
 use ruststream_zeromq::{ZmqEndpoint, ZmqFanout, ZmqQueue, ZmqQueuePublish, ZmqRpc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use zeromq::prelude::*;
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -228,12 +229,16 @@ async fn wire_layout_is_stable_for_foreign_peers() {
     // exactly as the docs tell a Python peer to. The client's `connect` returns once the
     // handshake is done and the subscription is the socket's peer, so the first send has
     // somewhere to go.
-    let mut raw = zeromq::PushSocket::new();
-    raw.connect(&address).await.expect("raw peer connects");
+    let raw = Zmq::current().socket(SocketType::Push, Options::default());
+    raw.connect(address.as_str())
+        .await
+        .expect("raw peer connects");
 
-    let mut frames = zeromq::ZmqMessage::from("orders");
-    frames.push_back(bytes::Bytes::from_static(b"content-type: application/json"));
-    frames.push_back(bytes::Bytes::from_static(b"{\"id\":2}"));
+    let frames = Message::multipart([
+        Bytes::from_static(b"orders"),
+        Bytes::from_static(b"content-type: application/json"),
+        Bytes::from_static(b"{\"id\":2}"),
+    ]);
     raw.send(frames).await.expect("raw send succeeds");
 
     let mut stream = pin!(subscriber.stream());
@@ -266,9 +271,11 @@ async fn a_single_frame_from_a_plain_push_is_the_payload() {
         .expect("subscription opens");
     let address = connected.bound_address().expect("subscription bound");
 
-    let mut raw = zeromq::PushSocket::new();
-    raw.connect(&address).await.expect("raw peer connects");
-    raw.send(zeromq::ZmqMessage::from("{\"id\":2}"))
+    let raw = Zmq::current().socket(SocketType::Push, Options::default());
+    raw.connect(address.as_str())
+        .await
+        .expect("raw peer connects");
+    raw.send(Message::single(Bytes::from_static(b"{\"id\":2}")))
         .await
         .expect("raw send succeeds");
 
@@ -304,14 +311,16 @@ async fn a_single_frame_from_a_plain_pub_is_the_payload_its_prefix_matched() {
         .expect("subscription opens");
     let address = connected.bound_address().expect("subscription bound");
 
-    let mut raw = zeromq::PubSocket::new();
-    raw.connect(&address).await.expect("raw peer connects");
+    let raw = Zmq::current().socket(SocketType::Pub, Options::default());
+    raw.connect(address.as_str())
+        .await
+        .expect("raw peer connects");
     let mut stream = pin!(subscriber.stream());
     // A PUB drops what it sends before the subscription's filter has reached it, so the peer
     // repeats the frame until one arrives.
     let mut received = None;
     for _ in 0..50 {
-        raw.send(zeromq::ZmqMessage::from("orders.eu 7"))
+        raw.send(Message::single(Bytes::from_static(b"orders.eu 7")))
             .await
             .expect("raw send succeeds");
         if let Ok(Some(next)) =
@@ -346,9 +355,11 @@ async fn a_single_frame_request_from_a_plain_dealer_is_the_payload() {
         .expect("subscription opens");
     let address = connected.bound_address().expect("subscription bound");
 
-    let mut raw = zeromq::DealerSocket::new();
-    raw.connect(&address).await.expect("raw peer connects");
-    raw.send(zeromq::ZmqMessage::from("{\"amount\":3}"))
+    let raw = Zmq::current().socket(SocketType::Dealer, Options::default());
+    raw.connect(address.as_str())
+        .await
+        .expect("raw peer connects");
+    raw.send(Message::single(Bytes::from_static(b"{\"amount\":3}")))
         .await
         .expect("raw send succeeds");
 
@@ -385,12 +396,16 @@ async fn a_frame_past_the_payload_is_refused_on_the_subscription() {
         .expect("subscription opens");
     let address = connected.bound_address().expect("subscription bound");
 
-    let mut raw = zeromq::PushSocket::new();
-    raw.connect(&address).await.expect("raw peer connects");
-    let mut frames = zeromq::ZmqMessage::from("orders");
-    frames.push_back(bytes::Bytes::new());
-    frames.push_back(bytes::Bytes::from_static(b"part one"));
-    frames.push_back(bytes::Bytes::from_static(b"part two"));
+    let raw = Zmq::current().socket(SocketType::Push, Options::default());
+    raw.connect(address.as_str())
+        .await
+        .expect("raw peer connects");
+    let frames = Message::multipart([
+        Bytes::from_static(b"orders"),
+        Bytes::new(),
+        Bytes::from_static(b"part one"),
+        Bytes::from_static(b"part two"),
+    ]);
     raw.send(frames).await.expect("raw send succeeds");
 
     let mut stream = pin!(subscriber.stream());
@@ -425,7 +440,8 @@ fn ipc_endpoint(label: &str) -> (String, PathBuf) {
 /// than copied. The run also covers `ipc://`, the transport a same-host deployment uses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn competing_consumers_split_one_stream_and_never_duplicate_it() {
-    const JOBS: usize = 6;
+    /// The most jobs the test publishes before both consumers must have taken one.
+    const JOBS: usize = 500;
 
     let (address, path) = ipc_endpoint("competing");
     let producer = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
@@ -468,25 +484,26 @@ async fn competing_consumers_split_one_stream_and_never_duplicate_it() {
         .await
         .expect("the publishing task runs")
         .expect("the first job reaches the consumer that attached");
-    for id in 1..JOBS {
-        publisher
-            .publish(
-                OutgoingMessage::new("jobs", id.to_string().as_bytes()),
-                None,
-            )
-            .await
-            .expect("the job is published");
-    }
-
+    // The second consumer is still dialing while the first takes jobs, and round-robin reaches
+    // only the peers that are ready, so jobs go one at a time until both sides have taken one.
     let mut seen = Vec::new();
-    let mut from_left = 0usize;
-    while seen.len() < JOBS {
+    let mut sides = [0usize; 2];
+    for id in 0..JOBS {
+        if id > 0 {
+            publisher
+                .publish(
+                    OutgoingMessage::new("jobs", id.to_string().as_bytes()),
+                    None,
+                )
+                .await
+                .expect("the job is published");
+        }
         let (delivery, side) = tokio::time::timeout(RECV_TIMEOUT, async {
             let mut left_stream = pin!(left.stream());
             let mut right_stream = pin!(right.stream());
             tokio::select! {
-                next = left_stream.next() => (next, 1usize),
-                next = right_stream.next() => (next, 0usize),
+                next = left_stream.next() => (next, 0usize),
+                next = right_stream.next() => (next, 1usize),
             }
         })
         .await
@@ -494,17 +511,20 @@ async fn competing_consumers_split_one_stream_and_never_duplicate_it() {
         let delivery = delivery
             .expect("the stream is open")
             .expect("the delivery is well formed");
-        from_left += side;
+        sides[side] += 1;
         seen.push(String::from_utf8(delivery.payload().to_vec()).expect("the payload is text"));
+        if sides.iter().all(|&taken| taken > 0) {
+            break;
+        }
     }
 
-    seen.sort_unstable();
-    let expected: Vec<String> = (0..JOBS).map(|id| id.to_string()).collect();
+    let taken = seen.len();
+    seen.sort_unstable_by_key(|id| id.parse::<usize>().expect("a job id"));
+    let expected: Vec<String> = (0..taken).map(|id| id.to_string()).collect();
     assert_eq!(seen, expected, "every job must arrive exactly once");
     assert!(
-        from_left > 0 && from_left < JOBS,
-        "the stream must be split rather than handed to one consumer: {from_left} of {JOBS} \
-         went left",
+        sides.iter().all(|&taken| taken > 0),
+        "the stream must be split rather than handed to one consumer: {sides:?} of {taken}",
     );
 
     producer.shutdown().await.expect("the producer shuts down");
@@ -698,7 +718,7 @@ async fn a_dropped_bound_subscription_frees_its_endpoint() {
 /// broker split the stream the peer pushes, as every worker behind a ventilator does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscriptions_that_dial_share_one_broker() {
-    let mut ventilator = zeromq::PushSocket::new();
+    let ventilator = Zmq::current().socket(SocketType::Push, Options::default());
     let address = ventilator
         .bind("tcp://127.0.0.1:0")
         .await
@@ -759,12 +779,16 @@ async fn a_malformed_header_frame_from_a_foreign_peer_reads_as_no_headers() {
         .expect("subscription opens");
     let address = connected.bound_address().expect("subscription bound");
 
-    let mut raw = zeromq::PushSocket::new();
-    raw.connect(&address).await.expect("raw peer connects");
+    let raw = Zmq::current().socket(SocketType::Push, Options::default());
+    raw.connect(address.as_str())
+        .await
+        .expect("raw peer connects");
 
-    let mut frames = zeromq::ZmqMessage::from("orders");
-    frames.push_back(bytes::Bytes::from_static(b"content-type application/json"));
-    frames.push_back(bytes::Bytes::from_static(b"{}"));
+    let frames = Message::multipart([
+        Bytes::from_static(b"orders"),
+        Bytes::from_static(b"content-type application/json"),
+        Bytes::from_static(b"{}"),
+    ]);
     // The client's `connect` returns once the subscription is the socket's peer.
     raw.send(frames).await.expect("raw send succeeds");
 

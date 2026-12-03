@@ -1,13 +1,13 @@
 ---
 title: Design
 sidebar_position: 2
-description: "Where ruststream-zeromq sits: between the RustStream runtime and the zeromq client, with a socket per subscription and per publisher, and no server."
+description: "Where ruststream-zeromq sits: between the RustStream runtime and the omq.rs client, with a socket per subscription and per publisher, and no server."
 ---
 
 import {Diagram} from '@site/src/components/Diagrams';
 
 export const words = {
-  "title": "The service, the RustStream runtime, this crate, the zeromq client and the peers, top to bottom",
+  "title": "The service, the RustStream runtime, this crate, the omq.rs client and the peers, top to bottom",
   "text": "The diagram as text",
   "service": "Your service",
   "handlers": ["#[subscriber]", "handlers"],
@@ -15,14 +15,14 @@ export const words = {
   "core": "RustStream core",
   "runtime": ["Runtime: dispatch, codecs, retries,", "batches assembled on the client"],
   "crate": "ruststream-zeromq",
-  "subscriptions": ["Subscription: a task", "reads the socket into", "a bounded channel"],
+  "subscriptions": ["Subscription:", "reads its socket,", "read_ahead per peer"],
   "publishers": ["Publisher: a socket", "bind: at startup", "dial: first publish"],
   "brokers": ["ZmqQueue, ZmqFanout,", "ZmqRpc"],
   "lifecycle": ["Shared state: the", "endpoint, the bound", "listener, closed"],
   "wire": ["Frame layout", "name, headers, payload"],
-  "client": "zeromq client",
+  "client": "omq.rs client",
   "receiving": ["PULL, SUB, ROUTER"],
-  "sending": ["PUSH, PUB, XPUB,", "ROUTER, DEALER"],
+  "sending": ["PUSH, PUB,", "ROUTER, DEALER"],
   "peers": ["Peers: other processes, any language,", "no server between them"],
   "testing": ["Under the testing feature, an in-process transport", "can take the place of the sockets"],
   "mounted": "mounted",
@@ -31,13 +31,13 @@ export const words = {
 
 # Design
 
-Where `ruststream-zeromq` sits: between the RustStream runtime and the `zeromq` client, with a
+Where `ruststream-zeromq` sits: between the RustStream runtime and the `omq-tokio` client, with a
 socket per subscription and per publisher, and no server.
 
 <Diagram name="design" words={words} />
 
-The crate implements the core's broker traits over [`zeromq`](https://docs.rs/zeromq/0.6.0/zeromq/),
-a ZeroMQ client written in Rust. The runtime above it is the same for every broker. Everything
+The crate implements the core's broker traits over [`omq-tokio`](https://docs.rs/omq-tokio),
+the omq.rs ZeroMQ client, written in Rust on tokio. The runtime above it is the same for every broker. Everything
 ZeroMQ-specific is in this crate: [three brokers](../components/broker/index.md), one per socket
 pattern, [the frame layout](zeromq/frames.md), [what an ack means](../components/settlement/index.md)
 and [where a retry copy goes](../components/settlement/out-retry.md).
@@ -52,24 +52,20 @@ A [subscription](../components/subscriptions/index.md) is a name, the broker car
 [publish](../components/publishing/index.md) carries its frames alone, because a ZMTP send takes
 frames and nothing else.
 
-Each subscription opens a socket of its own and a task that owns it. The task reads one message
-at a time into a channel the handler takes from, as [Backpressure](backpressure.md) draws. Each
+Each subscription opens a socket of its own and reads it one message at a time. The client holds
+up to `read_ahead` messages per peer for it, as [Backpressure](backpressure.md) draws. Each
 publisher has a socket of its own: on the bind side it attaches at startup, so peers that dial it
 connect before the first message, and a dialing publisher attaches on its first publish. A publisher on an endpoint this
 service binds for one of its subscriptions dials that subscription's listener. On the fan-out it
-is an XPUB that waits for the subscription's filter once, at the attach, so its first message is
-not dropped.
+waits for the subscription's filter once, at the attach, so its first message is not dropped.
 
 Every socket attaches, and every task runs, on the runtime the broker connected on, whichever
 runtime asked. A handler on a thread of its own can publish, and the socket it attaches outlives
 that thread's runtime.
 
-A queue send survives a dropped publish. The client takes the peer out of its rotation while a
-send to it waits, so a send dropped at that moment would lose the peer for good. The publisher
-keeps the send in flight beside its socket, and the next publish completes it before its own. The
-crate forbids `unsafe` code, so the `selfie` and `aliasable` crates hold the send that borrows its
-socket. The socket is boxed once per publisher, and a publish adds no allocation to what the
-client spends.
+Every publish survives being dropped: the client takes a message whole or not at all, so a
+dropped publish sends nothing and leaves the publisher as it was. A socket that is dropped still
+delivers what it accepted, as a libzmq socket does.
 
 ## In process
 

@@ -6,7 +6,7 @@ description: "使用 RustStream 的 ZeroMQ Broker ruststream-zeromq 构建 ZeroM
 
 # 指南
 
-`ruststream-zeromq` 是 [RustStream](https://powersemmi.github.io/ruststream/latest/zh/) 的 ZeroMQ Broker，基于纯 Rust 实现的 [zeromq](https://docs.rs/zeromq) 客户端构建。
+`ruststream-zeromq` 是 [RustStream](https://powersemmi.github.io/ruststream/latest/zh/) 的 ZeroMQ Broker，基于纯 Rust 实现的 [omq.rs](https://docs.rs/omq-tokio) 客户端构建。
 ZeroMQ 中间没有服务器：服务之间通过 `tcp://` 和 `ipc://` 套接字直接通信。
 
 本 crate 为每种套接字模式提供一个 Broker。

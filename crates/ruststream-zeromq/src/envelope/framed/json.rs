@@ -106,10 +106,8 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<&'de Raw
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-
     use super::*;
-    use crate::envelope::{Envelope, Framed, Pattern};
+    use crate::envelope::{Envelope, Framed, Pattern, ReceivedFrames};
 
     const JSON: Framed<JsonCodec> = Framed::new(JsonCodec);
 
@@ -134,11 +132,11 @@ mod tests {
         let opened = JSON
             .open(
                 Pattern::PushPull,
-                VecDeque::from([Bytes::from_static(b"orders"), document]),
+                ReceivedFrames::from(vec![Bytes::from_static(b"orders"), document]),
             )
             .expect("opens");
         let headers = Framed::<JsonCodec>::headers(&opened.head).expect("reads");
-        (opened.payload, headers)
+        (opened.payload.into_bytes(), headers)
     }
 
     /// A payload that is JSON text travels as a value of the document, byte for byte.

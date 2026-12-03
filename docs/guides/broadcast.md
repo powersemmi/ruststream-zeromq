@@ -74,7 +74,7 @@ A service that announces to its own subscription loses nothing to this: its publ
 ## Slow watchers
 
 A watcher reads at most [`read_ahead`](../components/subscriptions/read-ahead.md) deliveries ahead of its handler, 1000 by default.
-Past that it stops reading, and the socket buffers fill.
+Past that the client stops reading that peer, and the socket buffers fill.
 The publisher then waits for the slowest watcher whose prefix matches.
 So a slow watcher slows the announcer down instead of losing announcements.
 

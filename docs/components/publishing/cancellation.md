@@ -1,7 +1,7 @@
 ---
 sidebar_position: 2
 title: Cancellation
-description: "A queue publish is cancel-safe; a fan-out publish, a reply and a request are not, so give up through a timeout, not a select! arm."
+description: "Every publish is cancel-safe: a dropped publish sends nothing and leaves the publisher usable; a request is bounded by its timeout."
 ---
 
 import Tabs from '@theme/Tabs';
@@ -9,20 +9,14 @@ import TabItem from '@theme/TabItem';
 
 # Cancellation
 
-A queue publish is cancel-safe; a fan-out publish, a reply and a request are not, so give up through a timeout, not a `select!` arm.
+Every publish is cancel-safe: a dropped publish sends nothing and leaves the publisher usable, and a request is bounded by its timeout.
 
 A publish waits while the peer applies [back-pressure](../../architecture/backpressure.md), so a caller may drop it before it completes.
-On [`ZmqQueue`](../broker/zmq-queue.md) that is safe.
-A publish dropped before the socket took its message sends nothing.
-One dropped in the middle of the send leaves its message with the publisher, and the next publish through it completes that send before its own.
+The client takes a message whole or not at all, so a publish that is dropped, on [`ZmqQueue`](../broker/zmq-queue.md), on [`ZmqFanout`](../broker/zmq-fanout.md) or as a reply, sends nothing.
+The publisher sends the next message as if the dropped one had not been tried.
 
-A fan-out publish and a reply are not cancel-safe.
-Dropping one can leave the message half handed to the socket.
-On a reply, the requester then waits out its timeout.
 Dropping a [request](../request-reply/index.md) closes the DEALER socket it went out on: an answer already on its way is lost, and the request itself may have reached the responder.
-
-So a handler gives up on a request through its timeout, which ends the wait cleanly and returns [`ZmqError::RequestTimeout`](../broker/errors.md).
-A fan-out publish or a reply that must not hold up other work runs in a task of its own rather than inside a `select!` arm.
+So a handler bounds a request through its timeout, which ends the wait cleanly and returns [`ZmqError::RequestTimeout`](../broker/errors.md).
 
 [Request and reply](../../guides/request-reply.md) gives up on a request through its timeout and asks again later.
 

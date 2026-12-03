@@ -75,7 +75,7 @@ import TabItem from '@theme/TabItem';
 ## 慢观察者 {/* #slow-watchers */}
 
 观察者最多领先处理器 [`read_ahead`](../components/subscriptions/read-ahead.md) 次投递读取，默认 1000。
-超出后它停止读取，套接字缓冲区随之填满。
+超出后客户端停止读取该对端，套接字缓冲区随之填满。
 这时发布者等待前缀匹配的观察者中最慢的那一个。
 因此慢观察者会让通告方放慢，而不会丢失通告。
 

@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
+use omq_tokio::Message as WireMessage;
 #[cfg(feature = "cbor")]
 use ruststream::codec::CborCodec;
 #[cfg(feature = "json")]
@@ -28,14 +29,12 @@ use ruststream::codec::MsgpackCodec;
 use ruststream::testing::{Coordinator, InProcess, TestableBroker};
 use ruststream::{OutgoingMessage, RawMessage};
 use tokio::sync::mpsc;
-use zeromq::ZmqError as WireError;
-use zeromq::ZmqMessage as WireMessage;
 
 use crate::common::Lifecycle;
 use crate::endpoint::{Bind, Connect, EndpointRole, Side};
 #[cfg(any(feature = "json", feature = "cbor", feature = "msgpack"))]
 use crate::envelope::Framed;
-use crate::envelope::{self, Envelope, Frames, NoOp, Pattern, frames};
+use crate::envelope::{self, Envelope, Frames, NoOp, Pattern, ReceivedFrames, frames};
 use crate::error::ZmqError;
 use crate::fanout::{ConnectedZmqFanout, ZmqFanout};
 use crate::message::{ZmqMessage, ZmqRequest};
@@ -230,7 +229,7 @@ impl Bus {
     ) -> usize {
         let mut state = self.state();
         record(&mut state, envelope, pattern, destination, &frames);
-        let first = frames.get(0).map_or(&[][..], Bytes::as_ref);
+        let first = frames.part_slice(0).unwrap_or_default();
         let chosen: Vec<_> = match pick {
             Pick::Nobody => Vec::new(),
             Pick::All => state.subscriptions.iter().collect(),
@@ -258,10 +257,10 @@ impl Bus {
         // The sends are the subscribers' business, not the registry's.
         drop(state);
 
-        let mut received = frames;
-        if let Some(identity) = identity {
-            received.push_front(identity.clone());
-        }
+        let received = match identity {
+            Some(identity) => WireMessage::with_prefix(identity.clone(), frames),
+            None => frames,
+        };
         let reached = chosen.len();
         for deliver in chosen {
             deliver(received.clone(), self.coordinator.get());
@@ -282,10 +281,13 @@ impl Bus {
         destination: &str,
         frames: WireMessage,
     ) -> Result<(), ZmqError> {
-        let mut frames = frames.into_vecdeque();
+        let mut frames = frames;
         let identity = frames.pop_front().unwrap_or_default();
-        let frames = WireMessage::try_from(frames)
-            .map_err(|_| ZmqError::Wire("a reply needs a frame behind the peer identity".into()))?;
+        if frames.is_empty() {
+            return Err(ZmqError::Wire(
+                "a reply needs a frame behind the peer identity".into(),
+            ));
+        }
         let mut state = self.state();
         let waiting = match state.peers.get(&identity) {
             Some(Peer::Waiting(inbox)) => Some(inbox.clone()),
@@ -297,8 +299,7 @@ impl Bus {
             None => {
                 return Err(ZmqError::Send {
                     name: destination.to_owned(),
-                    reason: WireError::Other("Destination client not found by identity")
-                        .to_string(),
+                    reason: "no route to peer".to_owned(),
                 });
             }
         };
@@ -350,13 +351,10 @@ fn record<Env: Envelope>(
     destination: &str,
     frames: &WireMessage,
 ) {
-    let entry = match envelope.open(pattern, frames.clone().into_vecdeque()) {
-        Ok(opened) => RawMessage::new(destination, opened.payload)
+    let entry = match envelope.open(pattern, ReceivedFrames::new(frames.clone())) {
+        Ok(opened) => RawMessage::new(destination, opened.payload.into_bytes())
             .with_headers(Env::headers(&opened.head).unwrap_or_default()),
-        Err(_) => RawMessage::new(
-            destination,
-            frames.iter().last().cloned().unwrap_or_default(),
-        ),
+        Err(_) => RawMessage::new(destination, frames.iter().last().unwrap_or_default()),
     };
     state
         .log
@@ -399,8 +397,7 @@ fn foreign<Env: Envelope>(
                 message.headers(),
                 Bytes::copy_from_slice(message.payload()),
             );
-            return WireMessage::try_from(frames)
-                .expect("a list built from named frames is never empty");
+            return WireMessage::multipart(frames);
         }
         panic!(
             "a peer writing the {} envelope cannot send the injected message: {err}",
@@ -621,7 +618,7 @@ pub(crate) async fn request<Env: Envelope>(
     );
     let exchange = async {
         while let Some(reply) = inbox.recv().await {
-            let reply = envelope::read(envelope, Pattern::DealerRouter, reply.into_vecdeque())?;
+            let reply = envelope::read(envelope, Pattern::DealerRouter, reply)?;
             if answers(&reply, correlation) {
                 return Ok(reply);
             }

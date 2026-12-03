@@ -37,7 +37,7 @@ tokio = { version = "1", features = ["macros", "rt"] }
 | `testing` | `TestApp` 背后的进程内模式 |
 
 ZeroMQ 没有服务器，因此不需要安装或启动任何东西。
-本 crate 通过 [zeromq](https://docs.rs/zeromq) 使用 ZMTP 协议通信，这是一个用 Rust 编写的客户端。
+本 crate 通过 [omq.rs](https://docs.rs/omq-tokio) 使用 ZMTP 协议通信，这是一个用 Rust 编写、基于 tokio 的客户端。
 因此构建既不需要 libzmq，也不需要 C 编译器。
 两个进程直接通信，经由 `tcp://`，或者经由 `ipc://`，即同一主机上的 Unix 套接字。
 

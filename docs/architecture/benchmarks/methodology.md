@@ -15,7 +15,7 @@ and this page states what it is on ZeroMQ.
 One process runs each scenario three times over, as three loops that differ in one thing: what
 carries the messages.
 
-- **Raw client.** `zeromq` sockets, driven directly: receive, decode.
+- **Raw client.** `omq-tokio` sockets, driven directly: receive, decode.
 - **Broker crate.** This crate and nothing above it: the broker connects, a subscription opens,
   and a loop pulls messages off its stream, decodes them and acks them.
 - **RustStream.** The service a user writes: a `#[subscriber]` handler and the app around it.
@@ -60,10 +60,10 @@ row is transport-bound.
 
 Each scenario of the [cost chart](index.md#cost-of-the-code) is the service a user writes, on the
 production broker bound to a TCP port on the loopback, built without the `testing` feature. The
-peer is a raw `zeromq` socket on a thread of its own that writes this crate's three frames.
+peer is a raw `omq-tokio` socket on a thread of its own that writes this crate's three frames.
 
 The peer writes every message before the count starts, while the service is not reading, and the
-messages wait in the kernel's buffers. PUSH/PULL keeps them for a consumer that is not reading, so
+messages wait in the kernel's buffers and the client's receive queue. PUSH/PULL keeps them for a consumer that is not reading, so
 the consume and batch scenarios use it. The reply scenario is DEALER/ROUTER, where an answer goes
 back to the peer that asked, and its count runs until the peer has read every answer.
 
@@ -71,9 +71,9 @@ Instructions come from callgrind and allocations from DHAT. A scenario runs over
 1000, then 2000. The difference between the last two is the steady cost of a message, and the
 single message is the cold start.
 
-Across three runs of one binary, consume gave the same instruction count, and the other two
-agreed within a third of a percent: how the peer reads answers and when a batch closes depend on
-timing. The allocation counts agreed within one block. A run against a saved baseline fails on
+Across four runs of one binary, consume and batch agreed within half a percent, and reply within
+three percent: how the peer reads answers and when a batch closes depend on timing. The
+allocation counts were the same on every run. A run against a saved baseline fails on
 two percent more instructions in a scenario. Allocations are held to a floor each scenario
 declares, on every run.
 

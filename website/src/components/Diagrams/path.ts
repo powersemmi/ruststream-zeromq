@@ -6,9 +6,9 @@ import type {Words} from './words';
 export function path(words: Words): {boxes: Box[]; links: Link[]} {
   return chain(words, [
     {key: 'peer', kind: 'service', href: '/architecture/zeromq/'},
+    {key: 'channel', kind: 'broker', href: '/components/subscriptions/read-ahead/'},
     {key: 'driver', kind: 'broker'},
     {key: 'read', kind: 'broker', href: '/components/wire/'},
-    {key: 'channel', kind: 'broker', href: '/components/subscriptions/read-ahead/'},
     {key: 'dispatch', kind: 'core', href: '/architecture/backpressure/'},
     {key: 'decode'},
     {key: 'body', kind: 'service', href: '/components/subscriptions/'},

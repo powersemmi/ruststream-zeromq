@@ -22,7 +22,7 @@
 ---
 
 `ruststream-zeromq` connects a RustStream service to a ZeroMQ topology over the pure-Rust
-[`zeromq`](https://crates.io/crates/zeromq) implementation, on TCP and IPC. Peers talk directly,
+[`omq-tokio`](https://docs.rs/omq-tokio) client (omq.rs), on TCP and IPC. Peers talk directly,
 so a Rust service joins sockets a Python worker or a C++ daemon already speaks.
 Handlers, routing, codecs and middleware come from the framework; this crate is the transport.
 
