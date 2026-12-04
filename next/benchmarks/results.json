@@ -1,0 +1,123 @@
+{
+  "schema": 3,
+  "crate": "ruststream-zeromq",
+  "crate_version": "0.8.0-rc.1",
+  "core_version": "0.8.0-rc.1",
+  "measured_at": "2026-12-02",
+  "environment": {
+    "cpu": "AMD Ryzen 9 7900X 12-Core Processor",
+    "architecture": "x86_64",
+    "cpu_frequency": "427-5912 MHz",
+    "cores": "12 physical, 24 logical",
+    "memory": "62.4 GiB",
+    "memory_speed": "unknown",
+    "os": "Linux 7.3.4-1-moloko",
+    "broker": "none: ZeroMQ has no broker, so the peer is a PUSH socket in the same process, over tcp:// on the loopback and over ipc://, with omq-tokio's default socket options (a high-water mark of 1000 messages on each side)",
+    "round_trip": "tcp:// 16.1 us, ipc:// 17.5 us (20000 REQ/REP exchanges on the same transport, outside every loop)",
+    "rustc": "1.100.0",
+    "profile": "bench, inheriting release (opt-level = 3, lto = fat, codegen-units = 16, debug = line-tables-only)",
+    "features": "ruststream-zeromq default (none), ruststream macros,json",
+    "rustflags": "none (the recipe clears RUSTFLAGS, so the numbers are not tied to this CPU)",
+    "valgrind": "3.25.1"
+  },
+  "scenarios": [
+    {
+      "name": "PUSH/PULL over tcp:// on the loopback, 512 B JSON",
+      "unit": "msg/s",
+      "messages": 12135067,
+      "pairs": 3,
+      "raw": {
+        "best": 2037992,
+        "median": 2037677,
+        "worst": 1992599
+      },
+      "adapter": {
+        "best": 1722402,
+        "median": 1712705,
+        "worst": 1645018
+      },
+      "framework": {
+        "best": 1699921,
+        "median": 1647872,
+        "worst": 1639124
+      },
+      "adapter_overhead_percent": 15.5,
+      "adapter_verdict": "measured",
+      "overhead_percent": 16.6,
+      "verdict": "measured",
+      "broker_bound": false
+    },
+    {
+      "name": "PUSH/PULL over ipc://, 512 B JSON",
+      "unit": "msg/s",
+      "messages": 9268272,
+      "pairs": 3,
+      "raw": {
+        "best": 1978596,
+        "median": 1950215,
+        "worst": 1798929
+      },
+      "adapter": {
+        "best": 1662246,
+        "median": 1657389,
+        "worst": 1652866
+      },
+      "framework": {
+        "best": 1652455,
+        "median": 1633558,
+        "worst": 1626618
+      },
+      "adapter_overhead_percent": 16.0,
+      "adapter_verdict": "measured",
+      "overhead_percent": 16.5,
+      "verdict": "measured",
+      "broker_bound": false
+    }
+  ],
+  "code": [
+    {
+      "name": "PUSH/PULL on the loopback, JSON decode into a small struct, ack each",
+      "messages": 1000,
+      "framework": {
+        "instructions": 4711.6,
+        "allocations": 1.0
+      },
+      "cold": {
+        "instructions": 445256,
+        "allocations": 322
+      },
+      "gated": true
+    },
+    {
+      "name": "DEALER/ROUTER on the loopback, answered to the requesting peer",
+      "messages": 1000,
+      "framework": {
+        "instructions": 15088.8,
+        "allocations": 12.0
+      },
+      "cold": {
+        "instructions": 290233,
+        "allocations": 245
+      },
+      "gated": true
+    },
+    {
+      "name": "PUSH/PULL on the loopback, in batches of 64 assembled on the client",
+      "messages": 1000,
+      "framework": {
+        "instructions": 4680.3,
+        "allocations": 1.0
+      },
+      "cold": {
+        "instructions": 452716,
+        "allocations": 327
+      },
+      "gated": true
+    }
+  ],
+  "code_measured": {
+    "crate_version": "0.8.0-rc.1",
+    "core_version": "0.8.0-rc.1",
+    "measured_at": "2026-12-01"
+  }
+}
