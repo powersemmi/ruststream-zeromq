@@ -1012,9 +1012,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4bcc98ba7c2810f7d0513b6c6ae23eb46d6f593e33e1886bd21cca186eccb95"
+checksum = "22a73d3b517e2cc513d3e38ababdbcbad24dd2065c398823678f9a3791820ee0"
 dependencies = [
  "inventory",
  "ruststream-asyncapi",
@@ -1032,9 +1032,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-asyncapi"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d7801c3927b3e50e453dc3ff927607cd6a0abbc0cd18da87562d2d607511302"
+checksum = "9a5605734a3f663156944aea254670832d80faac2083039bf673bf0a142cdacb"
 dependencies = [
  "ruststream-core",
  "ruststream-runtime",
@@ -1046,9 +1046,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-cli"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1e6bb9f932712157101eaa0aacb728963323864afe9cd881589458f1022ebef"
+checksum = "496196aceb28f010ff61ce347da57a44afc4f95f43d793615c49b121a37a4358"
 dependencies = [
  "ruststream-asyncapi",
  "ruststream-runtime",
@@ -1061,9 +1061,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-conformance"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bbf83cf8266a27ced78d796f563ad739a2a1154e13ab9fd38e3e5b1a45f44e6"
+checksum = "82eeeabd33d3a0f47f0db40de07ea135ea5e2bf0b476877cbe462ff6edfde5c6"
 dependencies = [
  "bytes",
  "futures",
@@ -1079,9 +1079,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-core"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2911073cf630af9652a94b07ff745753115b81dc2faf686626d04187cb3d45c"
+checksum = "6c866520f3fcf4abb598694c777a51283c44cb6865733ef4dd267b94cf01c377"
 dependencies = [
  "bytes",
  "bytes-utils",
@@ -1100,16 +1100,16 @@ dependencies = [
 [[package]]
 name = "ruststream-example-suite"
 version = "0.0.0"
-source = "git+https://github.com/powersemmi/ruststream?branch=main#a4b4dae6de7b319bb12822bcc4384d89a258b45c"
+source = "git+https://github.com/powersemmi/ruststream?branch=main#3f38faf935f1583575555dc46d0aaf16432393ab"
 dependencies = [
  "toml",
 ]
 
 [[package]]
 name = "ruststream-macros"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c20abab4a45b4baa96ef74d325cbc58ad2ec088dbdbf0dbae8f9f6c9de611b5"
+checksum = "4e101f6c5c85a5a07b612c8457620a84cad0ff92b67755b34c3a58a175858fae"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1118,9 +1118,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-memory"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f07ecf1ea57b53c39dc04f60c317f1f0057a29646a7ae372715f5e264a26792"
+checksum = "b6c2551a710be0000350d325936c4ad3a069403f18caaf6a7737688f8e4529b2"
 dependencies = [
  "assert_no_alloc",
  "critical-section",
@@ -1134,9 +1134,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-runtime"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbaaaf484a23a880006d3dc1cca034eae5d697e3027d242b752bbe3a8e4da39f"
+checksum = "d161097315dc214d0f085972553e582fa96c2c6d848319d2100f7fe67bddf910"
 dependencies = [
  "assert_no_alloc",
  "ciborium",
@@ -1161,9 +1161,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-runtime-embassy"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8140c9aba4c9b02a1c51543f0c69fe6c896c3fe77fe6a2c24ca17f1c7fb50529"
+checksum = "c28b3f2a5d92551e8c8870bb34f6136734292a53727d97dc7ae558b5106c6df4"
 dependencies = [
  "embassy-futures",
  "embassy-sync",
@@ -1181,9 +1181,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-runtime-tokio"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "729240718d353d68af679ebcd5eccc55dff2336c9d7d3148fad47b21cd3f6b26"
+checksum = "ee143c465e75919d805f87bdb0d7a41b91faa9b752c8d732f4ce753f5390a329"
 dependencies = [
  "bytes",
  "crossbeam-queue",
@@ -1199,9 +1199,9 @@ dependencies = [
 
 [[package]]
 name = "ruststream-testing"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7b24731d955e8f9641610ccfe9f2c4c85c2d4bbff524b3056caa1ed9c86badf"
+checksum = "5855ad354edf6a7d31d50eb93667816d5ff6cfe38e24f9f083ecda37343e1da5"
 dependencies = [
  "inventory",
  "ruststream-core",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-zeromq"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.5"
 dependencies = [
  "base64",
  "bytes",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-zeromq-bench"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.5"
 dependencies = [
  "bytes",
  "futures",
