@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/ruststream-zeromq", "crates/ruststream-zeromq-bench"]
 
 [workspace.package]
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.5"
 edition = "2024"
 # Follows the core's floor, 1.95 since ruststream 0.7.
 rust-version = "1.95"
