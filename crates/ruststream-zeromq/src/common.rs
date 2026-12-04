@@ -313,10 +313,15 @@ impl Lifecycle {
         .into_iter()
         .filter_map(|publisher| publisher.0.upgrade())
         .collect();
+        // Publishers that paired while the endpoint was free share the one socket that listens
+        // there, so the first of them to give it up is the one whose socket dials the subscription.
+        let mut dials = Vec::with_capacity(listening.len());
         for slot in &listening {
-            if let Some(outlet) = slot.get().and_then(|attached| attached.socket.socket()) {
-                outlet.unlisten().await;
-            }
+            let gave_up = match slot.get().and_then(|attached| attached.socket.socket()) {
+                Some(outlet) => outlet.unlisten().await,
+                None => false,
+            };
+            dials.push(gave_up);
         }
         // A bind that fails after the publishers gave the endpoint up leaves them dialing nothing:
         // only another process taking the address in between gets here, and the subscription is
@@ -326,9 +331,9 @@ impl Lifecycle {
             address,
             subscription: subscription.to_owned(),
         });
-        for slot in &listening {
+        for (slot, dials) in listening.iter().zip(dials) {
             if let Some(attached) = slot.get() {
-                attached.rejoin(&listener).await;
+                attached.rejoin(&listener, dials).await;
             }
         }
         *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&listener));
@@ -396,6 +401,29 @@ impl Lifecycle {
         listening.push(publisher);
     }
 
+    /// The socket a publisher of this service already listens on the endpoint through, for
+    /// another publisher pairing while no subscription of this service holds the endpoint.
+    ///
+    /// The endpoint is one address, so a second socket listening there would find it taken: every
+    /// publisher that pairs while it is free sends through the first one's socket, and the peers
+    /// that dial the endpoint take from all of them. Called under [`attaching`](Self::attaching).
+    pub(crate) fn listening_outlet(&self) -> Option<Outlet> {
+        if !matches!(self.send_target(), SendTarget::Listen(_)) {
+            return None;
+        }
+        let mut listening = self
+            .listening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        listening.retain(OwnListener::is_alive);
+        listening.iter().find_map(|publisher| {
+            let slot = publisher.0.upgrade()?;
+            slot.get()
+                .and_then(|attached| attached.socket.socket())
+                .map(Outlet::share)
+        })
+    }
+
     /// Attaches a sending socket per [`send_target`](Self::send_target), and returns the local
     /// listener it dialed, if it dialed one.
     pub(crate) async fn attach_sender(&self, socket: &Socket) -> Result<Attachment, ZmqError> {
@@ -446,31 +474,46 @@ pub(crate) async fn attach_to(
 #[derive(Debug)]
 pub(crate) struct Outlet {
     pub(crate) socket: Socket,
-    /// Read and written only when a subscription of this service takes the endpoint over.
-    listening: StdMutex<Option<WireEndpoint>>,
+    /// Read and written only when a subscription of this service takes the endpoint over. Shared
+    /// by every publisher that sends through the same listening socket, so the listener is given
+    /// up once.
+    listening: Arc<StdMutex<Option<WireEndpoint>>>,
 }
 
 impl Outlet {
-    pub(crate) const fn new(socket: Socket, listening: Option<WireEndpoint>) -> Self {
+    pub(crate) fn new(socket: Socket, listening: Option<WireEndpoint>) -> Self {
         Self {
             socket,
-            listening: StdMutex::new(listening),
+            listening: Arc::new(StdMutex::new(listening)),
+        }
+    }
+
+    /// The same socket and listener, for another publisher that sends through them.
+    fn share(&self) -> Self {
+        Self {
+            socket: self.socket.clone(),
+            listening: Arc::clone(&self.listening),
         }
     }
 
     /// Closes the listener the socket holds and waits until it has let its address go, so a
     /// subscription can bind it next. The socket stays open, with what it queued.
-    async fn unlisten(&self) {
+    ///
+    /// Answers whether this call gave the listener up: a publisher sharing the socket with one
+    /// that already did finds nothing left to close.
+    async fn unlisten(&self) -> bool {
         let listening = self
             .listening
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(listening) = listening
-            && let Err(err) = self.socket.unbind(listening).await
-        {
+        let Some(listening) = listening else {
+            return false;
+        };
+        if let Err(err) = self.socket.unbind(listening).await {
             tracing::warn!(error = %err, "a publisher's listener did not close cleanly");
         }
+        true
     }
 }
 
@@ -512,10 +555,12 @@ impl Attached {
         self.listens.as_ref().map_or(Waits::ForRoom, Waits::ForPeer)
     }
 
-    /// Dials `listener`, the subscription that took the endpoint over, and from then on reaches
-    /// that subscription. A PUB waits for the subscription's filter, as at an attach.
-    async fn rejoin(&self, listener: &Listener) {
-        if let Some(outlet) = self.socket.socket() {
+    /// Dials `listener`, the subscription that took the endpoint over, when `dials`, and from
+    /// then on reaches that subscription. A PUB waits for the subscription's filter, as at an
+    /// attach. A publisher sharing its socket with one that dials reaches the subscription
+    /// through that dial.
+    async fn rejoin(&self, listener: &Listener, dials: bool) {
+        if dials && let Some(outlet) = self.socket.socket() {
             let before = outlet
                 .socket
                 .wait_subscribed(0, PEER_WINDOW)

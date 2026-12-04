@@ -634,6 +634,8 @@ impl<Env: Envelope> BatchSubscriber for ZmqSubscriber<Env> {
 /// the endpoint itself, for peers to dial. When a subscription of the same broker binds the
 /// endpoint later, the publisher gives the endpoint up first, on a fixed port and on port zero
 /// alike, and then dials that subscription with the same socket, so a publish never waits on it.
+/// Every publisher of the broker paired while the endpoint is free, in any scope, sends through
+/// that one listening socket.
 ///
 /// # Examples
 ///
@@ -697,6 +699,9 @@ async fn attach(lifecycle: &SharedLifecycle) -> Result<Attached, ZmqError> {
     let attaching = Arc::clone(lifecycle);
     let (outlet, local, listens) = lifecycle
         .on_runtime(async move {
+            if let Some(outlet) = attaching.listening_outlet() {
+                return Ok((outlet, None, true));
+            }
             let socket = attaching.socket(SocketType::Push, DEFAULT_READ_AHEAD);
             let attachment = attaching.attach_sender(&socket).await?;
             let local = attachment

@@ -118,3 +118,47 @@ async fn a_sub_peer_connects_to_a_binding_fanout_publisher_before_its_first_publ
         Some(&b"announced"[..]),
     );
 }
+
+/// Two scopes that each pair a publisher on the same binding queue send through one listening
+/// socket: the endpoint is one address, and a PULL peer that dials it takes from both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_publishers_paired_on_one_binding_queue_reach_the_peer_that_dials_it() {
+    let address = fixed_port();
+    let connected = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
+        .connect()
+        .await
+        .expect("the queue connects");
+    let first = ZmqQueuePublish
+        .pair(&connected)
+        .await
+        .expect("the first publisher pairs");
+    let second = ZmqQueuePublish
+        .pair(&connected)
+        .await
+        .expect("the second publisher pairs on the endpoint the first listens on");
+
+    let worker = Context::current().socket(SocketType::Pull, Options::default());
+    tokio::time::timeout(CONNECT, worker.connect(address.as_str()))
+        .await
+        .expect("the publishers listen before their first publish")
+        .expect("the worker connects");
+
+    first
+        .publish(message("jobs", b"first"), None)
+        .await
+        .expect("the worker takes the first publisher's job");
+    second
+        .publish(message("jobs", b"second"), None)
+        .await
+        .expect("the worker takes the second publisher's job");
+    let mut received = Vec::new();
+    for _ in 0..2 {
+        let frames = tokio::time::timeout(WAIT, worker.recv())
+            .await
+            .expect("a job arrives")
+            .expect("the worker reads it");
+        received.push(payload(&frames).expect("a payload frame"));
+    }
+    received.sort();
+    assert_eq!(received, [&b"first"[..], &b"second"[..]]);
+}
