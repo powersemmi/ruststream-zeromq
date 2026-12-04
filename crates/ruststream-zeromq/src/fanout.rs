@@ -516,7 +516,8 @@ impl<Env: Envelope> Subscribe for ConnectedZmqFanout<Connect, Env> {
 /// A publisher that sends before any subscription of its service binds the endpoint listens on
 /// the endpoint itself, for peers to dial. When a subscription of the same broker binds the
 /// endpoint later, the publisher gives the endpoint up first, and then dials that subscription
-/// with the same socket and waits for its filter.
+/// with the same socket and waits for its filter. Every publisher of the broker paired while the
+/// endpoint is free, in any scope, sends through that one listening socket.
 #[derive(Clone)]
 pub struct ZmqFanoutPublisher<Env = Frames> {
     cell: Arc<OnceCell<SharedLifecycle>>,
@@ -666,6 +667,9 @@ async fn attach(lifecycle: &SharedLifecycle) -> Result<Attached, ZmqError> {
     let attaching = Arc::clone(lifecycle);
     let outlet = lifecycle
         .on_runtime(async move {
+            if let Some(outlet) = attaching.listening_outlet() {
+                return Ok((outlet, None, true));
+            }
             let socket = attaching.socket(SocketType::Pub, DEFAULT_READ_AHEAD);
             let target = attaching.send_target();
             let address = target.address().to_owned();
