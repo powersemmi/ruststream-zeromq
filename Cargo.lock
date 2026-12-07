@@ -736,9 +736,9 @@ dependencies = [
 
 [[package]]
 name = "omq-proto"
-version = "0.42.6"
+version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12f4a22990bfa27e83196d1fec35fbc0817df154f1700b2ba409a2c2130fb1d1"
+checksum = "811b15d1d9525142bf22125da2a6e467152b1188564c5b2c22a68a882f4fa63b"
 dependencies = [
  "bytes",
  "concurrent-queue",
@@ -752,9 +752,9 @@ dependencies = [
 
 [[package]]
 name = "omq-shm"
-version = "0.10.6"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fbe7cb983b4b47dd4cbfadb221c354d4b96bdba1137335e4d50256c2a3c5874"
+checksum = "c70349091a709ca83cb3ccf4ad12ab375c43077ca59452ccd2bd3e087fba6a08"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -766,9 +766,9 @@ dependencies = [
 
 [[package]]
 name = "omq-tokio"
-version = "0.40.3"
+version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f17084f89ffcf05d10c7a7e509e08aac554165f1da6812f5fa932bb79288f6f"
+checksum = "a7da611e0aa770880f1fb6ad050c1ceefb811df8169065c21ab11259f9bfb8ba"
 dependencies = [
  "arc-swap",
  "bytes",
