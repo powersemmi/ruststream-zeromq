@@ -13,6 +13,7 @@ mod harness_zmq;
 mod header_values;
 mod in_process_zmq;
 mod integration_zmq;
+mod lost_copy;
 mod peer_not_ready;
 mod peer_restart;
 mod publish_handover;

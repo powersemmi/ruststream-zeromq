@@ -44,7 +44,9 @@ A retry that must happen goes through a copy, as below.
 
 A job that fails asks for another try in 30 seconds with [`retry_after`](../components/settlement/retries.md).
 The runtime waits out the delay and publishes a copy of the delivery, its payload and headers as they arrived.
-The copy waits in the memory of the service, so a process that stops before the delay is over loses it.
+The copy waits in the memory of the service, so a process that dies before the delay is over loses it.
+On a queue or a fan-out the service binds itself, a graceful stop waits for the delay, and the copy is then lost with a warning in the log.
+A service that must keep such a copy uses a broker that stores messages.
 
 ## The invoice worker
 

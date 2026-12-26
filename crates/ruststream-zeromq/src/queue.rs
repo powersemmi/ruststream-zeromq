@@ -73,7 +73,6 @@ use std::future::{Future, ready};
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use futures::Stream;
 use omq_tokio::{Message, SocketType};
@@ -498,7 +497,7 @@ impl<Role: EndpointRole, Env: Envelope> ConnectedBroker for ConnectedZmqQueue<Ro
     type Closed = ();
 
     fn shutdown(self) -> impl Future<Output = Result<(), Self::Error>> {
-        self.lifecycle.closed.store(true, Ordering::Release);
+        self.lifecycle.close();
         ready(Ok(()))
     }
 }
@@ -806,9 +805,10 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
                 msg,
             ));
         };
-        if let Err(closed) = lifecycle.ensure_open() {
-            return Err(PublishMessageError::with_message(closed, msg));
-        }
+        let unsubscribed = match lifecycle.ensure_open() {
+            Ok(unsubscribed) => unsubscribed,
+            Err(closed) => return Err(PublishMessageError::with_message(closed, msg)),
+        };
         // Checked here rather than by the type: whether one broker both subscribes and publishes is
         // decided by the scopes a service mounts, and the peer at the far end is the deployment's,
         // so the refusal comes before the handshake would give it. Checked on every publish, not
@@ -848,7 +848,18 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
             None,
             (name, &headers, payload.freeze()),
         )?;
+        // Asked before the send, so a publish dropped here has sent nothing.
+        let unheard = if unsubscribed {
+            attached.unheard().await
+        } else {
+            None
+        };
         let sent = send_through(attached, &self.envelope, name, frames).await;
+        if let Some(subscription) = unheard
+            && sent.is_ok()
+        {
+            attached.report_unheard(subscription);
+        }
         sent.map_err(|unsent| {
             envelope::hand_back(&self.envelope, Pattern::PushPull, name, headers, unsent)
         })

@@ -87,7 +87,7 @@ ZeroMQ 在服务之间没有服务器，因此原本由 Broker 决定的事情�
 
 关闭时，服务停止它的订阅，并关闭它的套接字。
 此后，先前交出的发布者以 [`ZmqError::NotConnected`](../components/broker/shutdown.md) 失败，而不是向空无一物的连接发送。
-被关闭的套接字仍会投递它已接收的消息。
+被关闭的套接字仍会投递它已接收的消息，但尚未被任何对端取走的[请求](../components/request-reply/index.md)除外，它随调用结束而撤回。
 每一次发布都可以安全地取消（[取消](../components/publishing/cancellation.md)）；请求由它的超时限定。
 
 ## 测试配置 {/* #testing-the-configuration */}
