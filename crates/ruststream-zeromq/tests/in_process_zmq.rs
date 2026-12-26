@@ -470,6 +470,37 @@ async fn a_request_times_out_when_nothing_answers() {
     );
 }
 
+/// A request that ended before a responder subscribed is gone, as its DEALER is over the sockets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_ended_before_a_responder_subscribed_never_reaches_it() {
+    let broker = bound_rpc().await;
+    let publisher = broker.publisher();
+    publisher
+        .request(
+            OutgoingMessage::new("echo", b"timed out".as_slice()),
+            NOTHING,
+        )
+        .await
+        .expect_err("nobody answers yet");
+    let dropped = publisher.request(OutgoingMessage::new("echo", b"dropped".as_slice()), WAIT);
+    assert!(
+        tokio::time::timeout(NOTHING, dropped).await.is_err(),
+        "the caller drops the request while it waits",
+    );
+
+    let mut responder = broker.subscribe("echo").await.expect("the responder");
+    let asking = broker.publisher();
+    let control = tokio::spawn(async move {
+        let _ = asking
+            .request(OutgoingMessage::new("echo", b"control".as_slice()), NOTHING)
+            .await;
+    });
+
+    assert_eq!(next_payload(&mut responder).await, b"control");
+    expect_idle(&mut responder, "an ended request is not delivered later").await;
+    control.await.expect("the request task joins");
+}
+
 /// A request of a service whose responders dial the endpoint goes to the peer there, over a
 /// DEALER that dials it too, and never to the service's own responder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

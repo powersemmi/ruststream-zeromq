@@ -13,6 +13,7 @@ import TabItem from '@theme/TabItem';
 
 The broker's shutdown returns at once.
 A message a publish handed to a socket is the socket's to deliver: a socket that is closed or dropped keeps sending what it accepted to a peer that takes it, for as long as the process runs, as a libzmq socket lingers.
+The DEALER of a [request](../request-reply/index.md) closes with its call, and a request no peer has taken goes with it.
 A message still queued when the process exits is lost.
 The runtime first stops the subscriptions and lets the handlers in flight finish.
 Then it shuts each broker down, and a subscription's socket closes as the runtime drops it.
