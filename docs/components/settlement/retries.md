@@ -13,7 +13,9 @@ import TabItem from '@theme/TabItem';
 
 The runtime waits out the delay and publishes a copy of the delivery, its payload and headers as they arrived.
 The copy carries [`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER) incremented, and a handler reads it like any other header.
-The copy waits in the memory of the service, so a process that stops before the delay is over loses it.
+The copy waits in the memory of the service, so a process that dies before the delay is over loses it.
+On a queue or a fan-out the service binds itself, a graceful stop waits for the delay, and the copy is then lost with a warning in the log.
+A service that must keep such a copy uses a broker that stores messages.
 
 `max_attempts(n)` caps the deliveries of one message at the mount site, the first one included.
 ZMTP has no delivery counter, so the framework counts through that header, and the cap holds wherever the copies travel.

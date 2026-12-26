@@ -64,7 +64,6 @@ use std::future::{Future, ready};
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use omq_tokio::SocketType;
 #[cfg(feature = "asyncapi")]
@@ -463,7 +462,7 @@ impl<Role: EndpointRole, Env: Envelope> ConnectedBroker for ConnectedZmqFanout<R
     type Closed = ();
 
     fn shutdown(self) -> impl Future<Output = Result<(), Self::Error>> {
-        self.lifecycle.closed.store(true, Ordering::Release);
+        self.lifecycle.close();
         ready(Ok(()))
     }
 }
@@ -591,9 +590,10 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
                 msg,
             ));
         };
-        if let Err(closed) = lifecycle.ensure_open() {
-            return Err(PublishMessageError::with_message(closed, msg));
-        }
+        let unsubscribed = match lifecycle.ensure_open() {
+            Ok(unsubscribed) => unsubscribed,
+            Err(closed) => return Err(PublishMessageError::with_message(closed, msg)),
+        };
         // Checked here rather than by the type: whether one broker both subscribes and publishes is
         // decided by the scopes a service mounts, and the peer at the far end is the deployment's,
         // so the refusal comes before the handshake would give it. Checked on every publish, not
@@ -622,7 +622,7 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
             None,
             (name, &headers, payload.freeze()),
         )?;
-        match &attached.socket {
+        let sent = match &attached.socket {
             // A PUB socket takes a message no subscriber matches and drops it, as the pattern
             // drops it, so a send waits only for a slow matching subscriber.
             Sender::Socket(outlet) => send(&outlet.socket, attached.waits(), name, frames)
@@ -640,7 +640,11 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
                 bus.send((&self.envelope, Pattern::PubSub), name, frames, None, pick);
                 Ok(())
             }
+        };
+        if unsubscribed && sent.is_ok() {
+            attached.report_unheard().await;
         }
+        sent
     }
 }
 
