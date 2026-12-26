@@ -86,7 +86,7 @@ The generated AsyncAPI document reports each endpoint's host and port without cr
 
 On shutdown the service stops its subscriptions and closes its sockets.
 A publisher handed out earlier then fails with [`ZmqError::NotConnected`](../components/broker/shutdown.md) instead of sending into nothing.
-A socket that is closed still delivers what it accepted.
+A socket that is closed still delivers what it accepted, except a [request](../components/request-reply/index.md) no peer has taken, which goes with its call.
 Every publish is safe to cancel ([Cancellation](../components/publishing/cancellation.md)); a request is bounded by its timeout.
 
 ## Testing the configuration

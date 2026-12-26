@@ -46,7 +46,8 @@ nothing is dropped for a slow one. A message that matches no filter is dropped w
 
 A send on the connect side before the peer is up is queued to the peer, up to the high-water
 mark, and delivered when the peer appears. A socket that is dropped still delivers what it
-accepted, as a libzmq socket does.
+accepted, as a libzmq socket does. The DEALER of a request is the exception: it closes with its
+call and withdraws a request no peer has taken.
 
 What bounds how far a subscription of this crate reads ahead is
 [`read_ahead`](../../components/subscriptions/read-ahead.md), and

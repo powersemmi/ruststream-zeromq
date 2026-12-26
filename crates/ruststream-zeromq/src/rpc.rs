@@ -606,7 +606,7 @@ impl<Env: Envelope> ConnectedBroker for ConnectedZmqRpc<Env> {
     type Closed = ();
 
     fn shutdown(self) -> impl Future<Output = Result<(), Self::Error>> {
-        self.shared.lifecycle.closed.store(true, Ordering::Release);
+        self.shared.lifecycle.close();
         ready(Ok(()))
     }
 }

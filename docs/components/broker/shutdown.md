@@ -17,6 +17,8 @@ The DEALER of a [request](../request-reply/index.md) closes with its call, and a
 A message still queued when the process exits is lost.
 The runtime first stops the subscriptions and lets the handlers in flight finish.
 Then it shuts each broker down, and a subscription's socket closes as the runtime drops it.
+On a queue or a fan-out the service binds itself, a stop waits for the delay of a [`retry_after`](../settlement/retries.md), and the copy is then lost with a warning in the log.
+A service that must keep such a copy uses a broker that stores messages.
 
 A publisher can outlive the broker: one a startup hook kept, one a sibling task took from [`RunningApp::publisher`](api:ruststream::runtime::RunningApp::publisher), or a clone of either.
 After shutdown, a publish through it returns `ZmqError::NotConnected` with the message it did not send.
