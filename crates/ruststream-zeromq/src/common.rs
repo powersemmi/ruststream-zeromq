@@ -40,15 +40,21 @@ pub(crate) const DEFAULT_READ_AHEAD: NonZeroUsize = nonzero!(1000_usize);
 
 /// A socket of `kind` on the broker's context, with the options every socket of this crate takes:
 /// a receive queue of `read_ahead` messages per peer, a PUB that waits for a slow subscriber
-/// instead of dropping its messages, a ROUTER that reports an answer to a peer that has gone, and
-/// a socket that, once dropped, still delivers what it accepted, as a libzmq socket does: a
-/// publish that returned is not lost because its publisher went away.
+/// instead of dropping its messages, and a ROUTER that reports an answer to a peer that has gone.
+///
+/// What a socket still holds when it is dropped depends on its kind. A DEALER carries one request,
+/// and dropping it withdraws the request no peer has taken: the caller was told it failed, so a
+/// responder that comes up later must not run it. Every other socket delivers what it accepted, as
+/// a libzmq socket does: a publish that returned is not lost because its publisher went away.
 pub(crate) fn socket(context: &Context, kind: SocketType, read_ahead: NonZeroUsize) -> Socket {
     let read_ahead = u32::try_from(read_ahead.get()).unwrap_or(u32::MAX);
     let options = Options::default()
         .recv_hwm(read_ahead)
-        .router_mandatory(true)
-        .linger_forever();
+        .router_mandatory(true);
+    let options = match kind {
+        SocketType::Dealer => options.linger(Duration::ZERO),
+        _ => options.linger_forever(),
+    };
     let options = Options {
         xpub_nodrop: true,
         ..options

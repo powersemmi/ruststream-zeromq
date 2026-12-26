@@ -49,6 +49,7 @@ async fn check(order: &Order, Out(scoring): Out<impl RequestReply>) -> HandlerOu
         Ok(answer) => answer,
         Err(err) => {
             tracing::warn!(order.id, %err, "no score, asking again later");
+            // The scoring service may have this request already, and then it runs twice.
             return HandlerOutcome::retry_after(ASK_AGAIN);
         }
     };
