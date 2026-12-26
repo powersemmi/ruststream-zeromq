@@ -260,7 +260,7 @@ const LIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// destination per delivery, so it declares [`Names`]. That right is on offer because [`Answer`]
 /// declares no destination of its own.
 #[derive(Debug, Clone, Copy)]
-struct ReplyToRequester;
+pub(crate) struct ReplyToRequester;
 
 impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
     type Destination = Names;

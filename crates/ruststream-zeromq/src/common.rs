@@ -5,7 +5,7 @@ use std::future::Future;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::panic;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -40,15 +40,21 @@ pub(crate) const DEFAULT_READ_AHEAD: NonZeroUsize = nonzero!(1000_usize);
 
 /// A socket of `kind` on the broker's context, with the options every socket of this crate takes:
 /// a receive queue of `read_ahead` messages per peer, a PUB that waits for a slow subscriber
-/// instead of dropping its messages, a ROUTER that reports an answer to a peer that has gone, and
-/// a socket that, once dropped, still delivers what it accepted, as a libzmq socket does: a
-/// publish that returned is not lost because its publisher went away.
+/// instead of dropping its messages, and a ROUTER that reports an answer to a peer that has gone.
+///
+/// What a socket still holds when it is dropped depends on its kind. A DEALER carries one request,
+/// and dropping it withdraws the request no peer has taken: the caller was told it failed, so a
+/// responder that comes up later must not run it. Every other socket delivers what it accepted, as
+/// a libzmq socket does: a publish that returned is not lost because its publisher went away.
 pub(crate) fn socket(context: &Context, kind: SocketType, read_ahead: NonZeroUsize) -> Socket {
     let read_ahead = u32::try_from(read_ahead.get()).unwrap_or(u32::MAX);
     let options = Options::default()
         .recv_hwm(read_ahead)
-        .router_mandatory(true)
-        .linger_forever();
+        .router_mandatory(true);
+    let options = match kind {
+        SocketType::Dealer => options.linger(Duration::ZERO),
+        _ => options.linger_forever(),
+    };
     let options = Options {
         xpub_nodrop: true,
         ..options
@@ -68,6 +74,12 @@ pub(crate) enum Transport {
     InProcess(Arc<Bus>),
 }
 
+/// The bit of [`Lifecycle::state`] a shutdown sets.
+const CLOSED: u8 = 1;
+/// The bit set once a subscription bound here has closed, and never cleared: whether a later one
+/// took its place is what a socket's own connection says.
+const UNSUBSCRIBED: u8 = 2;
+
 /// Shared lifecycle state: the endpoint, the listener a local subscription bound (which is what a
 /// same-process publisher dials for the loopback arrangement), the subscription that dialed the
 /// endpoint on the other side, and the closed flag aliased handles trip over.
@@ -78,7 +90,7 @@ pub(crate) struct Lifecycle {
     transport: Transport,
     /// The listener of the subscription bound here now; empty again once it has gone, so a later
     /// subscription can bind the endpoint.
-    listener: Arc<StdMutex<Option<Arc<Listener>>>>,
+    listener: StdMutex<Option<Arc<Listener>>>,
     /// Runs one bind at a time, so two subscriptions opening together cannot both bind, and
     /// orders each publisher attach against them, so a subscription that binds finds every
     /// publisher listening here in [`listening`](Self::listening).
@@ -91,7 +103,8 @@ pub(crate) struct Lifecycle {
     /// the sending end of the pattern, which takes nothing, so a publisher of the same broker has
     /// nowhere to send.
     dialer: OnceCell<String>,
-    pub(crate) closed: AtomicBool,
+    /// [`CLOSED`] and [`UNSUBSCRIBED`], in one byte so that a publish reads both with one load.
+    state: AtomicU8,
     /// The client's context on the runtime the broker connected on, which every socket of this
     /// broker is made in.
     context: Context,
@@ -139,11 +152,11 @@ impl Lifecycle {
             endpoint,
             #[cfg(feature = "testing")]
             transport: Transport::Sockets,
-            listener: Arc::new(StdMutex::new(None)),
+            listener: StdMutex::new(None),
             binding: tokio::sync::Mutex::new(()),
             listening: StdMutex::new(Vec::new()),
             dialer: OnceCell::new(),
-            closed: AtomicBool::new(false),
+            state: AtomicU8::new(0),
             // Built inside `connect`, which the runtime the broker connects on polls.
             context: Context::current(),
             runtime: Handle::current(),
@@ -209,11 +222,19 @@ impl Lifecycle {
         socket(&self.context, kind, read_ahead)
     }
 
-    pub(crate) fn ensure_open(&self) -> Result<(), ZmqError> {
-        if self.closed.load(Ordering::Acquire) {
+    /// Refuses a broker that has shut down. Answers whether a subscription of this service has
+    /// closed, for [`Attached::unheard`].
+    pub(crate) fn ensure_open(&self) -> Result<bool, ZmqError> {
+        let state = self.state.load(Ordering::Acquire);
+        if state & CLOSED != 0 {
             return Err(ZmqError::NotConnected);
         }
-        Ok(())
+        Ok(state & UNSUBSCRIBED != 0)
+    }
+
+    /// Marks the broker shut down, which every handle aliasing it then reports.
+    pub(crate) fn close(&self) {
+        self.state.fetch_or(CLOSED, Ordering::Release);
     }
 
     /// Attaches a receiving socket for `subscription` per the endpoint's side, recording the
@@ -223,7 +244,7 @@ impl Lifecycle {
     /// On the bind side the answer is the slot the subscription holds: the subscription keeps it
     /// for as long as it is open, and dropping it frees the endpoint for the next one.
     pub(crate) async fn attach_receiver(
-        &self,
+        self: &Arc<Self>,
         socket: &Socket,
         subscription: &str,
     ) -> Result<Option<BoundSlot>, ZmqError> {
@@ -263,7 +284,7 @@ impl Lifecycle {
     /// socket does, until it closes.
     #[cfg(feature = "testing")]
     pub(crate) async fn attach_in_process(
-        &self,
+        self: &Arc<Self>,
         subscription: &str,
     ) -> Result<Option<BoundSlot>, ZmqError> {
         match self.endpoint.side() {
@@ -283,7 +304,7 @@ impl Lifecycle {
     /// Binds the endpoint for `subscription` through `bind`: the subscription holds the endpoint
     /// until the returned slot is dropped, and one that opens while another holds it is refused.
     async fn hold_listener<Bind, Bound>(
-        &self,
+        self: &Arc<Self>,
         subscription: &str,
         bind: Bind,
     ) -> Result<BoundSlot, ZmqError>
@@ -338,7 +359,7 @@ impl Lifecycle {
         }
         *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&listener));
         Ok(BoundSlot {
-            slot: Arc::clone(&self.listener),
+            lifecycle: Arc::downgrade(self),
             listener,
         })
     }
@@ -387,7 +408,7 @@ impl Lifecycle {
     /// peer that dials the endpoint finds it before anything is sent. A dialing publisher waits
     /// for its first publish, because the peer it dials may not be up yet.
     pub(crate) fn attaches_on_pairing(&self) -> bool {
-        self.endpoint.side() == Side::Bind && !self.closed.load(Ordering::Acquire)
+        self.endpoint.side() == Side::Bind && self.ensure_open().is_ok()
     }
 
     /// Records a publisher listening on the endpoint itself, for a subscription that binds the
@@ -527,6 +548,8 @@ pub(crate) struct Attached {
     /// Set when the socket listens on the endpoint itself, where a send with no peer waits for
     /// one only so long.
     listens: Option<PeerWatch>,
+    /// The connection set [`unheard`](Self::unheard) last found a peer in.
+    heard: PeerWatch,
     /// Whether the socket is a PUB, which drops a message until a new peer's filter arrives.
     filters: bool,
 }
@@ -546,6 +569,7 @@ impl Attached {
             socket,
             local: cell,
             listens: listens.then(PeerWatch::default),
+            heard: PeerWatch::default(),
             filters,
         }
     }
@@ -553,6 +577,48 @@ impl Attached {
     /// What a send through this socket waits for when its queue is full.
     pub(crate) fn waits(&self) -> Waits<'_> {
         self.listens.as_ref().map_or(Waits::ForRoom, Waits::ForPeer)
+    }
+
+    /// The subscription of this service the socket dials, when it has closed and nothing else
+    /// listens at its address: a message sent now finds nobody, which is what becomes of a
+    /// deferred retry copy that comes due during a stop. Another process that has taken the
+    /// address receives it, and the answer is `None`.
+    ///
+    /// Asked only once [`Lifecycle::ensure_open`] has answered that a subscription closed, and
+    /// before the send: a publish dropped while it asks has sent nothing. The socket's task is
+    /// asked again only once the connection set has changed, so a service whose subscription
+    /// reopened pays a load per publish.
+    pub(crate) async fn unheard(&self) -> Option<&str> {
+        let subscription = self.local.get()?;
+        let socket = &self.socket.socket()?.socket;
+        let generation = socket.connections_generation();
+        if self.heard.confirmed(generation) {
+            return None;
+        }
+        if socket.wait_connected(1, Duration::ZERO).await.is_err() {
+            return Some(subscription);
+        }
+        self.heard.confirm(generation);
+        None
+    }
+
+    /// Logs a message the socket took for `subscription`, which [`unheard`](Self::unheard) found
+    /// closed. A PUB drops it; a PUSH keeps it for a peer that may still come.
+    pub(crate) fn report_unheard(&self, subscription: &str) {
+        if self.filters {
+            tracing::warn!(
+                subscription = %subscription,
+                "the subscription has closed and nothing else listens at its address: the \
+                 message sent to it is lost"
+            );
+        } else {
+            tracing::warn!(
+                subscription = %subscription,
+                "the subscription has closed and nothing else listens at its address: the \
+                 message sent to it is lost unless a subscription opens there before this \
+                 process exits"
+            );
+        }
     }
 
     /// Dials `listener`, the subscription that took the endpoint over, when `dials`, and from
@@ -610,13 +676,20 @@ impl OwnListener {
 /// frees the endpoint for the next subscription, unless another has taken it since.
 #[derive(Debug)]
 pub(crate) struct BoundSlot {
-    slot: Arc<StdMutex<Option<Arc<Listener>>>>,
+    lifecycle: Weak<Lifecycle>,
     listener: Arc<Listener>,
 }
 
 impl Drop for BoundSlot {
     fn drop(&mut self) {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(lifecycle) = self.lifecycle.upgrade() else {
+            return;
+        };
+        lifecycle.state.fetch_or(UNSUBSCRIBED, Ordering::Release);
+        let mut slot = lifecycle
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if slot
             .as_ref()
             .is_some_and(|held| Arc::ptr_eq(held, &self.listener))

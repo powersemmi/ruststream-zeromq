@@ -22,7 +22,9 @@ The DEALER keeps reading until an answer carries the same id, and the call retur
 With no matching answer within the timeout, the call returns `ZmqError::RequestTimeout`.
 The [responder](./responders.md) on the other side copies the id onto its answer.
 
-The timeout is the way to give up on a request: dropping the call closes its DEALER and sends nothing more, as [Cancellation](../publishing/cancellation.md) describes.
+The end of the call, by its timeout or by a dropped future, withdraws a request no peer has taken: a responder that comes up later does not run it.
+Once the request is on the wire the responder's handler may run, and the answer reaches nobody, so a request sent again can run twice.
+The timeout is the way to give up on a request, as [Cancellation](../publishing/cancellation.md) describes.
 After shutdown a request returns `ZmqError::NotConnected`.
 
 [Request and reply](../../guides/request-reply.md) asks a scoring service about each order from inside a handler.

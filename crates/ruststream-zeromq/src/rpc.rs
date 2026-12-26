@@ -606,7 +606,7 @@ impl<Env: Envelope> ConnectedBroker for ConnectedZmqRpc<Env> {
     type Closed = ();
 
     fn shutdown(self) -> impl Future<Output = Result<(), Self::Error>> {
-        self.shared.lifecycle.closed.store(true, Ordering::Release);
+        self.shared.lifecycle.close();
         ready(Ok(()))
     }
 }
@@ -974,11 +974,17 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
 impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
     type Reply = ZmqMessage<Env>;
 
+    /// The request waits for its peer within `timeout`, so a responder that comes up in that time
+    /// takes it. The end of the call, by `timeout` or by a dropped future, withdraws a request no
+    /// peer has taken: it never runs. Once the request is on the wire the responder's handler may
+    /// run, and an answer that comes after the end of the call reaches no one. A request sent
+    /// again can therefore run twice.
+    ///
     /// # Cancel safety
     ///
     /// Cancel-safe in that nothing outlives it: dropping the future closes the DEALER this request
-    /// was issued on. The request may have reached the responder already, and an answer then
-    /// reaches no one, so bound a request with `timeout` rather than by cancelling.
+    /// was issued on. Bound a request with `timeout` rather than by cancelling, so the call ends
+    /// with [`ZmqError::RequestTimeout`].
     async fn request(
         &self,
         msg: OutgoingMessage<'_, BytesMut>,

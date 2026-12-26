@@ -9,9 +9,11 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use futures::poll;
+use futures::{FutureExt, StreamExt, poll};
 use omq_tokio::{Context, Options, SocketType};
-use ruststream::{Broker, BytesMut, OutgoingMessage, Publisher};
+use ruststream::{
+    Broker, BytesMut, IncomingMessage, OutgoingMessage, Publisher, Subscribe, Subscriber,
+};
 use ruststream_zeromq::{ZmqEndpoint, ZmqQueue};
 use tokio::sync::mpsc;
 
@@ -115,4 +117,64 @@ async fn a_publish_dropped_under_back_pressure_leaves_the_publisher_usable() {
          after every bulk message before it",
     );
     reader.abort();
+}
+
+/// Once a subscription of the service has closed, a publish also asks its socket who listens, for
+/// the log. A publish dropped while it asks sends nothing, so a subscription that opens later
+/// receives only the message published after it.
+#[tokio::test]
+async fn a_publish_dropped_after_its_subscription_closed_sends_nothing() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a free port")
+        .local_addr()
+        .expect("its address")
+        .port();
+    let queue = ZmqQueue::new(ZmqEndpoint::bind(format!("tcp://127.0.0.1:{port}")))
+        .connect()
+        .await
+        .expect("the queue connects");
+    let mut first = queue.subscribe("jobs").await.expect("the subscription");
+    let publisher = queue.publisher();
+    publisher
+        .publish(OutgoingMessage::new("jobs", b"first".as_slice()), None)
+        .await
+        .expect("the publish leaves");
+    let received = tokio::time::timeout(GUARD, pin!(first.stream()).next())
+        .await
+        .expect("a message arrives")
+        .expect("the stream is open")
+        .expect("the message decodes");
+    assert_eq!(received.payload(), b"first");
+    drop(received);
+    drop(first);
+    // The publisher's socket sees its peer go.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let dropped = publisher
+        .publish(OutgoingMessage::new("jobs", b"dropped".as_slice()), None)
+        .now_or_never();
+    assert!(dropped.is_none(), "the publish is dropped while it waits");
+    publisher
+        .publish(OutgoingMessage::new("jobs", b"after".as_slice()), None)
+        .await
+        .expect("the socket queues it");
+
+    let mut second = queue.subscribe("jobs").await.expect("the address is free");
+    let received = tokio::time::timeout(GUARD, pin!(second.stream()).next())
+        .await
+        .expect("a message arrives")
+        .expect("the stream is open")
+        .expect("the message decodes");
+    assert_eq!(received.payload(), b"after");
+
+    // The first publish finds the new subscription; the next has nothing left to ask.
+    publisher
+        .publish(OutgoingMessage::new("jobs", b"asks".as_slice()), None)
+        .await
+        .expect("the subscription takes it");
+    publisher
+        .publish(OutgoingMessage::new("jobs", b"runs".as_slice()), None)
+        .now_or_never()
+        .expect("a publish to a subscription that listens waits for nothing")
+        .expect("the subscription takes it");
 }

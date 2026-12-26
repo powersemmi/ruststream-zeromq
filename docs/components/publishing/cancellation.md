@@ -15,7 +15,9 @@ A publish waits while the peer applies [back-pressure](../../architecture/backpr
 The client takes a message whole or not at all, so a publish that is dropped, on [`ZmqQueue`](../broker/zmq-queue.md), on [`ZmqFanout`](../broker/zmq-fanout.md) or as a reply, sends nothing.
 The publisher sends the next message as if the dropped one had not been tried.
 
-Dropping a [request](../request-reply/index.md) closes the DEALER socket it went out on: an answer already on its way is lost, and the request itself may have reached the responder.
+Dropping a [request](../request-reply/index.md) closes the DEALER socket it went out on, as running out of its timeout does.
+A request no peer has taken is withdrawn and never runs.
+One already on the wire may run the responder's handler, and its answer reaches nobody.
 So a handler bounds a request through its timeout, which ends the wait cleanly and returns [`ZmqError::RequestTimeout`](../broker/errors.md).
 
 [Request and reply](../../guides/request-reply.md) gives up on a request through its timeout and asks again later.

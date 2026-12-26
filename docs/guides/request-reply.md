@@ -98,7 +98,8 @@ A request that gets no answer in `ASK_TIMEOUT` fails with [`ZmqError::RequestTim
 `check` then returns [`retry_after(ASK_AGAIN)`](../components/settlement/retries.md), and the order comes back ten seconds later.
 `max_attempts` caps the tries at three.
 This is the Lazy Pirate pattern of the [ZeroMQ guide](https://zguide.zeromq.org/docs/chapter4/#Client-Side-Reliability-Lazy-Pirate-Pattern), with the framework keeping the count.
-A request that timed out may still have reached the responder, so a request must be safe to send twice.
+A request no peer has taken is withdrawn when it times out.
+One already on the wire may still run, and its answer reaches nobody, so the repeated request can run twice: a request must be safe to send twice.
 
 A request, a reply and every other publish are safe to cancel ([Cancellation](../components/publishing/cancellation.md)).
 A handler bounds a request through its timeout.

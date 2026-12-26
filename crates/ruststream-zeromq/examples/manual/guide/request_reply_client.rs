@@ -65,6 +65,7 @@ where
             Ok(answer) => answer,
             Err(err) => {
                 tracing::warn!(order.id, %err, "no score, asking again later");
+                // The scoring service may have this request already, and then it runs twice.
                 return Err(HandlerOutcome::retry_after(ASK_AGAIN));
             }
         };

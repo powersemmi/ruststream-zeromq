@@ -100,7 +100,8 @@ ROUTER 套接字知道每个请求来自哪个对端。
 这时 `check` 返回 `retry_after(ASK_AGAIN)`，订单在十秒后回来。
 `max_attempts` 把尝试次数限制为三次。
 这就是 [ZeroMQ 指南](https://zguide.zeromq.org/docs/chapter4/#Client-Side-Reliability-Lazy-Pirate-Pattern)中的 Lazy Pirate 模式，由框架负责计数。
-超时的请求可能已经到达了应答方，因此请求必须可以安全地发送两次。
+尚未被任何对端取走的请求，超时后即被撤回。
+已经发到线路上的请求仍可能被执行，而它的应答无人接收，因此重发的请求可能执行两次：请求必须可以安全地发送两次。
 
 请求、回复和其他每一次发布都可以安全地取消（[取消](../components/publishing/cancellation.md)）。
 处理器通过请求的超时来限定请求。
