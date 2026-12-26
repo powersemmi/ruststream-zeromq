@@ -20,7 +20,7 @@ The omq.rs client's own error is the `source` of `Endpoint`, so the client's typ
 | `Send` | a message could not leave: a publish its own subscription would receive back, a publish to a peer that only sends, an answer to a peer that has gone ("no route to peer"), a [header](../wire/headers.md) the text frame cannot carry, or, on the bind side, no peer within five seconds |
 | `Receive` | an open subscription failed to receive |
 | `Wire` | a peer sent frames that do not follow the [wire layout](../wire/index.md) |
-| `RequestTimeout` | a [request](../request-reply/index.md) got no answer within its timeout |
+| `RequestTimeout` | a [request](../request-reply/index.md) got no answer within its timeout; one already on the wire may still run |
 | `NotConnected` | a publisher, a responder or a request was used after the broker [shut down](./shutdown.md) |
 | `Invalid` | an address with a scheme other than `tcp://` or `ipc://`, or a second subscription on an endpoint the broker [binds](./endpoint/bind.md) |
 
