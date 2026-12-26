@@ -848,9 +848,17 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
             None,
             (name, &headers, payload.freeze()),
         )?;
+        // Asked before the send, so a publish dropped here has sent nothing.
+        let unheard = if unsubscribed {
+            attached.unheard().await
+        } else {
+            None
+        };
         let sent = send_through(attached, &self.envelope, name, frames).await;
-        if unsubscribed && sent.is_ok() {
-            attached.report_unheard().await;
+        if let Some(subscription) = unheard
+            && sent.is_ok()
+        {
+            attached.report_unheard(subscription);
         }
         sent.map_err(|unsent| {
             envelope::hand_back(&self.envelope, Pattern::PushPull, name, headers, unsent)

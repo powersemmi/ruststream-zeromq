@@ -223,7 +223,7 @@ impl Lifecycle {
     }
 
     /// Refuses a broker that has shut down. Answers whether a subscription of this service has
-    /// closed, for [`Attached::report_unheard`].
+    /// closed, for [`Attached::unheard`].
     pub(crate) fn ensure_open(&self) -> Result<bool, ZmqError> {
         let state = self.state.load(Ordering::Acquire);
         if state & CLOSED != 0 {
@@ -548,6 +548,8 @@ pub(crate) struct Attached {
     /// Set when the socket listens on the endpoint itself, where a send with no peer waits for
     /// one only so long.
     listens: Option<PeerWatch>,
+    /// The connection set [`unheard`](Self::unheard) last found a peer in.
+    heard: PeerWatch,
     /// Whether the socket is a PUB, which drops a message until a new peer's filter arrives.
     filters: bool,
 }
@@ -567,6 +569,7 @@ impl Attached {
             socket,
             local: cell,
             listens: listens.then(PeerWatch::default),
+            heard: PeerWatch::default(),
             filters,
         }
     }
@@ -576,26 +579,44 @@ impl Attached {
         self.listens.as_ref().map_or(Waits::ForRoom, Waits::ForPeer)
     }
 
-    /// Logs a message a socket that dials a subscription of this service has just taken, when
-    /// that subscription has closed and nothing else listens at its address: `ZeroMQ` stores
-    /// nothing, so the message is lost, which is what becomes of a deferred retry copy that
-    /// comes due during a stop. Another process that has taken the address receives it.
+    /// The subscription of this service the socket dials, when it has closed and nothing else
+    /// listens at its address: a message sent now finds nobody, which is what becomes of a
+    /// deferred retry copy that comes due during a stop. Another process that has taken the
+    /// address receives it, and the answer is `None`.
     ///
-    /// Asked only once [`Lifecycle::ensure_open`] has answered that a subscription closed, so a
-    /// running service pays nothing for it.
-    pub(crate) async fn report_unheard(&self) {
-        if let Some(subscription) = self.local.get()
-            && let Some(outlet) = self.socket.socket()
-            && outlet
-                .socket
-                .wait_connected(1, Duration::ZERO)
-                .await
-                .is_err()
-        {
+    /// Asked only once [`Lifecycle::ensure_open`] has answered that a subscription closed, and
+    /// before the send: a publish dropped while it asks has sent nothing. The socket's task is
+    /// asked again only once the connection set has changed, so a service whose subscription
+    /// reopened pays a load per publish.
+    pub(crate) async fn unheard(&self) -> Option<&str> {
+        let subscription = self.local.get()?;
+        let socket = &self.socket.socket()?.socket;
+        let generation = socket.connections_generation();
+        if self.heard.confirmed(generation) {
+            return None;
+        }
+        if socket.wait_connected(1, Duration::ZERO).await.is_err() {
+            return Some(subscription);
+        }
+        self.heard.confirm(generation);
+        None
+    }
+
+    /// Logs a message the socket took for `subscription`, which [`unheard`](Self::unheard) found
+    /// closed. A PUB drops it; a PUSH keeps it for a peer that may still come.
+    pub(crate) fn report_unheard(&self, subscription: &str) {
+        if self.filters {
             tracing::warn!(
                 subscription = %subscription,
                 "the subscription has closed and nothing else listens at its address: the \
                  message sent to it is lost"
+            );
+        } else {
+            tracing::warn!(
+                subscription = %subscription,
+                "the subscription has closed and nothing else listens at its address: the \
+                 message sent to it is lost unless a subscription opens there before this \
+                 process exits"
             );
         }
     }

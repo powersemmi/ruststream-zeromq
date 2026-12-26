@@ -622,6 +622,12 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
             None,
             (name, &headers, payload.freeze()),
         )?;
+        // Asked before the send, so a publish dropped here has sent nothing.
+        let unheard = if unsubscribed {
+            attached.unheard().await
+        } else {
+            None
+        };
         let sent = match &attached.socket {
             // A PUB socket takes a message no subscriber matches and drops it, as the pattern
             // drops it, so a send waits only for a slow matching subscriber.
@@ -641,8 +647,10 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
                 Ok(())
             }
         };
-        if unsubscribed && sent.is_ok() {
-            attached.report_unheard().await;
+        if let Some(subscription) = unheard
+            && sent.is_ok()
+        {
+            attached.report_unheard(subscription);
         }
         sent
     }
