@@ -1178,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-zeromq"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64",
  "bytes",
@@ -1196,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-zeromq-bench"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bytes",
  "futures",
