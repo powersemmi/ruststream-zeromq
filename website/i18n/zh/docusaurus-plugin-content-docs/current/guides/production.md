@@ -61,6 +61,7 @@ ZeroMQ 在服务之间没有服务器，因此原本由 Broker 决定的事情�
 绑定一端的发布者从服务启动时就开始监听，因此拨号连接它的对端能在第一条消息之前连上。
 拨号连接的发布者在第一次发布时接入，对端出现之前发送的消息会排入发往该对端的队列，最多到 1000 条消息的高水位，对端出现后投递。
 绑定一端的发送在没有已接入对端时，五秒后以 [`ZmqError::Send`](../components/broker/errors.md) 失败，错误中写明目的地。
+队列中已经在等待空位的发送也一样：最后一个对端离开五秒后以同样的错误失败。
 
 ## 对端重启 {/* #peer-restarts */}
 
@@ -86,6 +87,8 @@ ZeroMQ 在服务之间没有服务器，因此原本由 Broker 决定的事情�
 ## 关闭 {/* #shutdown */}
 
 关闭时，服务停止它的订阅，并关闭它的套接字。
+它会先让正在运行的处理器执行完，因此在发布中等待的处理器会推迟关闭。
+[`shutdown_timeout`](api:ruststream::runtime::RustStream::shutdown_timeout) 为这段等待设定上限。
 此后，先前交出的发布者以 [`ZmqError::NotConnected`](../components/broker/shutdown.md) 失败，而不是向空无一物的连接发送。
 被关闭的套接字仍会投递它已接收的消息，但尚未被任何对端取走的[请求](../components/request-reply/index.md)除外，它随调用结束而撤回。
 每一次发布都可以安全地取消（[取消](../components/publishing/cancellation.md)）；请求由它的超时限定。

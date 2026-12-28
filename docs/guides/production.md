@@ -60,6 +60,7 @@ So a service that dials may start before the peer it dials.
 A publisher on the bind side listens from the moment the service starts, so a peer that dials it connects before the first message.
 A publisher that dials attaches on its first publish, and a message sent before its peer is up is queued to the peer, up to the high-water mark of 1000 messages, and delivered when the peer appears.
 A send on the bind side with no peer attached fails after five seconds with [`ZmqError::Send`](../components/broker/errors.md), naming the destination.
+A queue's send that is already waiting for room fails the same way five seconds after the last peer has left.
 
 ## Peer restarts
 
@@ -85,6 +86,8 @@ The generated AsyncAPI document reports each endpoint's host and port without cr
 ## Shutdown
 
 On shutdown the service stops its subscriptions and closes its sockets.
+It lets the handlers in flight finish first, so a handler that waits in a publish holds the shutdown.
+[`shutdown_timeout`](api:ruststream::runtime::RustStream::shutdown_timeout) bounds it.
 A publisher handed out earlier then fails with [`ZmqError::NotConnected`](../components/broker/shutdown.md) instead of sending into nothing.
 A socket that is closed still delivers what it accepted, except a [request](../components/request-reply/index.md) no peer has taken, which goes with its call.
 Every publish is safe to cancel ([Cancellation](../components/publishing/cancellation.md)); a request is bounded by its timeout.

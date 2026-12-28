@@ -16,13 +16,14 @@ use omq_tokio::{
 use ruststream::{Settle, Subscriber, nonzero};
 use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
+use tokio::time::{Instant, timeout_at};
 
 use crate::endpoint::{Endpoint, Side};
 use crate::error::{ZmqError, box_err};
 #[cfg(feature = "testing")]
 use crate::in_process::{Bus, Deliveries, Registration};
 
-/// How long a publish on the bind side waits for a peer to attach before it fails, and how long
+/// How long a publish on the bind side waits with no peer attached before it fails, and how long
 /// a fan-out publisher that dials a subscription of this service waits for its filter.
 pub(crate) const PEER_WINDOW: Duration = Duration::from_secs(5);
 
@@ -747,10 +748,10 @@ pub(crate) fn dials_the_sender(
 
 /// Hands `message` to `socket` under `name`.
 ///
-/// A queue with room takes it at once, without a look at the clock. A full one waits: for room,
-/// where peers are attached, and on the bind side for a peer to attach, for [`PEER_WINDOW`] at
-/// most; a send on the connect side is queued to the peer before it is up, so it waits only for
-/// room.
+/// A queue with room takes it at once, without a look at the clock. A full one waits for room, as
+/// long as a peer is attached. A socket that listens gives the message back once it has had no
+/// peer for [`PEER_WINDOW`]; a send on the connect side is queued to the peer before it is up, so
+/// it waits only for room.
 ///
 /// # Cancel safety
 ///
@@ -770,19 +771,56 @@ pub(crate) async fn send(
             return Err(SendFailure::Wire(err.to_string()).into_unsent(name));
         }
     };
-    if let Waits::ForPeer(peers) = waits
-        && !peers.confirmed(socket.connections_generation())
-    {
+    let sent = match waits {
+        Waits::ForPeer(peers) => wait_beside_peers(socket, peers, message).await,
+        Waits::ForRoom => socket
+            .send(message)
+            .await
+            .map_err(|err| SendFailure::Wire(err.to_string())),
+    };
+    sent.map_err(|failure| failure.into_unsent(name))
+}
+
+/// Waits for a listening socket to take `message`, for as long as it has a peer and for
+/// [`PEER_WINDOW`] after the last one has left.
+///
+/// The message is offered with `try_send`, which takes it or hands it back, rather than left to a
+/// send future that could not be abandoned without losing it. Between offers nothing is polled:
+/// the client signals room and a change of its connections.
+async fn wait_beside_peers(
+    socket: &Socket,
+    peers: &PeerWatch,
+    mut message: Message,
+) -> Result<(), SendFailure> {
+    let mut alone_until = None;
+    loop {
+        // Taken before the peers are asked for, so a change after the answer wakes the wait.
         let generation = socket.connections_generation();
-        if socket.wait_connected(1, PEER_WINDOW).await.is_err() {
-            return Err(SendFailure::NoPeer(message).into_unsent(name));
+        message = match socket.try_send(message) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(message)) => message,
+            Err(TrySendError::Closed) => return Err(SendFailure::Closed),
+            Err(TrySendError::Error(err)) => return Err(SendFailure::Wire(err.to_string())),
+        };
+        if peers.confirmed(generation) || socket.wait_connected(1, Duration::ZERO).await.is_ok() {
+            peers.confirm(generation);
+            alone_until = None;
+        } else if Instant::now() >= *alone_until.get_or_insert_with(|| Instant::now() + PEER_WINDOW)
+        {
+            return Err(SendFailure::NoPeer(message));
         }
-        peers.confirm(generation);
+        let changed = async {
+            tokio::select! {
+                () = socket.wait_send_ready() => {}
+                // An error means the socket closed, which the next offer reports.
+                _ = socket.connections_changed(generation) => {}
+            }
+        };
+        match alone_until {
+            Some(deadline) => drop(timeout_at(deadline, changed).await),
+            None => changed.await,
+        }
     }
-    socket
-        .send(message)
-        .await
-        .map_err(|err| SendFailure::Wire(err.to_string()).into_unsent(name))
 }
 
 /// What a send with a full queue waits for: room alone, where the peer it is queued to exists
