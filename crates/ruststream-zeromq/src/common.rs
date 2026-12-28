@@ -15,9 +15,10 @@ use omq_tokio::{
 };
 use ruststream::{Settle, Subscriber, nonzero};
 use tokio::runtime::Handle;
-use tokio::sync::OnceCell;
-use tokio::time::{Instant, timeout_at};
+use tokio::sync::{OnceCell, watch};
+use tokio::time::{Instant, timeout, timeout_at};
 
+use crate::dial::{self, Dialing};
 use crate::endpoint::{Endpoint, Side};
 use crate::error::{ZmqError, box_err};
 #[cfg(feature = "testing")]
@@ -106,6 +107,8 @@ pub(crate) struct Lifecycle {
     dialer: OnceCell<String>,
     /// [`CLOSED`] and [`UNSUBSCRIBED`], in one byte so that a publish reads both with one load.
     state: AtomicU8,
+    /// Set by a shutdown, for whoever is waiting for a peer's name to be found.
+    closing: watch::Sender<bool>,
     /// The client's context on the runtime the broker connected on, which every socket of this
     /// broker is made in.
     context: Context,
@@ -158,6 +161,7 @@ impl Lifecycle {
             listening: StdMutex::new(Vec::new()),
             dialer: OnceCell::new(),
             state: AtomicU8::new(0),
+            closing: watch::Sender::new(false),
             // Built inside `connect`, which the runtime the broker connects on polls.
             context: Context::current(),
             runtime: Handle::current(),
@@ -236,19 +240,29 @@ impl Lifecycle {
     /// Marks the broker shut down, which every handle aliasing it then reports.
     pub(crate) fn close(&self) {
         self.state.fetch_or(CLOSED, Ordering::Release);
+        self.closing.send_replace(true);
+    }
+
+    /// Turns true when the broker shuts down.
+    pub(crate) fn closing(&self) -> watch::Receiver<bool> {
+        self.closing.subscribe()
     }
 
     /// Attaches a receiving socket for `subscription` per the endpoint's side, recording the
     /// listener on bind so a same-process publisher can dial it, and the dialing subscription on
     /// connect so a same-process publisher is refused before it dials a peer that only sends.
     ///
-    /// On the bind side the answer is the slot the subscription holds: the subscription keeps it
-    /// for as long as it is open, and dropping it frees the endpoint for the next one.
+    /// The answer is what the subscription holds for as long as it is open: on the bind side the
+    /// endpoint, free for the next one once it is dropped, and on the dialing side the task that
+    /// dials a name nobody knows yet, which ends with it.
+    ///
+    /// A dialing subscription opens whether or not the name is known. It waits for the first
+    /// lookup for [`PEER_WINDOW`] at most, and fails only on an endpoint that is wrong in itself.
     pub(crate) async fn attach_receiver(
         self: &Arc<Self>,
         socket: &Socket,
         subscription: &str,
-    ) -> Result<Option<BoundSlot>, ZmqError> {
+    ) -> Result<Held, ZmqError> {
         match self.endpoint.side() {
             Side::Bind => self
                 .hold_listener(subscription, async || {
@@ -262,17 +276,15 @@ impl Lifecycle {
                         })
                 })
                 .await
-                .map(Some),
+                .map(Held::endpoint),
             Side::Connect => {
-                socket
-                    .connect(self.endpoint.address())
-                    .await
-                    .map_err(|e| ZmqError::Endpoint {
-                        endpoint: self.endpoint.address().to_owned(),
-                        source: box_err(e),
-                    })?;
+                let address = self.endpoint.address();
+                let (dialing, first) = dial::subscription(socket, address, self.closing());
+                if let Ok(Ok(Some(refused))) = timeout(PEER_WINDOW, first).await {
+                    return Err(dial::refused(address, refused));
+                }
                 let _ = self.dialer.set(subscription.to_owned());
-                Ok(None)
+                Ok(Held::dialing(dialing))
             }
         }
     }
@@ -287,17 +299,17 @@ impl Lifecycle {
     pub(crate) async fn attach_in_process(
         self: &Arc<Self>,
         subscription: &str,
-    ) -> Result<Option<BoundSlot>, ZmqError> {
+    ) -> Result<Held, ZmqError> {
         match self.endpoint.side() {
             Side::Bind => self
                 .hold_listener(subscription, async || {
                     Ok(self.endpoint.address().to_owned())
                 })
                 .await
-                .map(Some),
+                .map(Held::endpoint),
             Side::Connect => {
                 let _ = self.dialer.set(subscription.to_owned());
-                Ok(None)
+                Ok(Held::default())
             }
         }
     }
@@ -446,10 +458,53 @@ impl Lifecycle {
         })
     }
 
+    /// Attaches a sending socket to `target`, a place [`send_target`](Self::send_target) named.
+    ///
+    /// A dial to a name nobody knows yet is repeated until `deadline`, and fails there with a
+    /// [`ZmqError::Send`] under the address, for the publisher to put the message's name on.
+    pub(crate) async fn attach_to(
+        &self,
+        socket: &Socket,
+        target: SendTarget<'_>,
+        deadline: Instant,
+    ) -> Result<Attachment, ZmqError> {
+        Ok(match &target {
+            SendTarget::Listen(address) => Attachment {
+                local: None,
+                listening: Some(
+                    socket
+                        .bind(*address)
+                        .await
+                        .map_err(|e| dial::refused(address, e))?,
+                ),
+            },
+            SendTarget::Dial(address) => {
+                dial::caller(socket, address, Some(deadline), self.closing())
+                    .await
+                    .map_err(|undialed| undialed.into_publish_error(address, PEER_WINDOW))?;
+                Attachment::default()
+            }
+            SendTarget::Local(listener) => {
+                socket
+                    .connect(listener.address.as_str())
+                    .await
+                    .map_err(|e| dial::refused(&listener.address, e))?;
+                Attachment {
+                    local: Some(Arc::clone(listener)),
+                    listening: None,
+                }
+            }
+        })
+    }
+
     /// Attaches a sending socket per [`send_target`](Self::send_target), and returns the local
-    /// listener it dialed, if it dialed one.
-    pub(crate) async fn attach_sender(&self, socket: &Socket) -> Result<Attachment, ZmqError> {
-        attach_to(socket, self.send_target()).await
+    /// listener it dialed, if it dialed one. See [`attach_to`](Self::attach_to).
+    pub(crate) async fn attach_sender(
+        &self,
+        socket: &Socket,
+        deadline: Instant,
+    ) -> Result<Attachment, ZmqError> {
+        self.attach_to(socket, self.send_target(), deadline).await
     }
 }
 
@@ -459,37 +514,6 @@ impl Lifecycle {
 pub(crate) struct Attachment {
     pub(crate) local: Option<Arc<Listener>>,
     pub(crate) listening: Option<WireEndpoint>,
-}
-
-/// Attaches a sending socket to `target`, a place [`Lifecycle::send_target`] named.
-pub(crate) async fn attach_to(
-    socket: &Socket,
-    target: SendTarget<'_>,
-) -> Result<Attachment, ZmqError> {
-    let refused = |e| ZmqError::Endpoint {
-        endpoint: target.address().to_owned(),
-        source: box_err(e),
-    };
-    Ok(match &target {
-        SendTarget::Listen(address) => Attachment {
-            local: None,
-            listening: Some(socket.bind(*address).await.map_err(refused)?),
-        },
-        SendTarget::Dial(address) => {
-            socket.connect(*address).await.map_err(refused)?;
-            Attachment::default()
-        }
-        SendTarget::Local(listener) => {
-            socket
-                .connect(listener.address.as_str())
-                .await
-                .map_err(refused)?;
-            Attachment {
-                local: Some(Arc::clone(listener)),
-                listening: None,
-            }
-        }
-    })
 }
 
 /// A sending socket, and the address it listens on when it listens on the endpoint itself.
@@ -696,6 +720,29 @@ impl Drop for BoundSlot {
             .is_some_and(|held| Arc::ptr_eq(held, &self.listener))
         {
             *slot = None;
+        }
+    }
+}
+
+/// What an open subscription holds, released when it closes.
+#[derive(Debug, Default)]
+pub(crate) struct Held {
+    _endpoint: Option<BoundSlot>,
+    _dialing: Option<Dialing>,
+}
+
+impl Held {
+    fn endpoint(slot: BoundSlot) -> Self {
+        Self {
+            _endpoint: Some(slot),
+            _dialing: None,
+        }
+    }
+
+    fn dialing(dialing: Dialing) -> Self {
+        Self {
+            _endpoint: None,
+            _dialing: Some(dialing),
         }
     }
 }
@@ -913,13 +960,13 @@ pub(crate) enum DeliveryReceiver<Reader: Read> {
     Socket {
         socket: Socket,
         reader: Reader,
-        _slot: Option<BoundSlot>,
+        _held: Held,
     },
     #[cfg(feature = "testing")]
     InProcess {
         rx: Deliveries<Reader::Item>,
         registration: Registration,
-        _slot: Option<BoundSlot>,
+        _held: Held,
     },
 }
 

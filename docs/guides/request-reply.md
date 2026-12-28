@@ -95,6 +95,7 @@ The `scoring` broker dials the scoring service and has no subscription; it only 
 ## Timeouts
 
 A request that gets no answer in `ASK_TIMEOUT` fails with [`ZmqError::RequestTimeout`](../components/broker/errors.md).
+The limit covers the lookup of the service's name, so a name nobody knows yet ends the same way, with nothing sent.
 `check` then returns [`retry_after(ASK_AGAIN)`](../components/settlement/retries.md), and the order comes back ten seconds later.
 `max_attempts` caps the tries at three.
 This is the Lazy Pirate pattern of the [ZeroMQ guide](https://zguide.zeromq.org/docs/chapter4/#Client-Side-Reliability-Lazy-Pirate-Pattern), with the framework keeping the count.

@@ -57,8 +57,16 @@ A subscription that binds opens its port at startup, and a port another process 
 A subscription that dials opens before its peer listens, and the client dials in the background until the peer is up.
 So a service that dials may start before the peer it dials.
 
+A peer is often named rather than numbered, and in Docker Compose or Kubernetes the name appears with the peer.
+A subscription that dials a name nobody knows yet still opens, after waiting five seconds at most for the first answer.
+It looks the name up again in the background until it is there, pausing 100 ms at first and twice as long each time, up to 10 seconds.
+Each lookup that finds nothing is logged as a warning naming the endpoint, so a misspelt name keeps showing.
+An address that is wrong in itself, such as one with no port, fails the start.
+
 A publisher on the bind side listens from the moment the service starts, so a peer that dials it connects before the first message.
 A publisher that dials attaches on its first publish, and a message sent before its peer is up is queued to the peer, up to the high-water mark of 1000 messages, and delivered when the peer appears.
+A publish to a name nobody knows yet is not queued: there is no address to queue it for.
+It waits for the name for five seconds and then fails with [`ZmqError::Send`](../components/broker/errors.md), which gives the message back.
 A send on the bind side with no peer attached fails after five seconds with [`ZmqError::Send`](../components/broker/errors.md), naming the destination.
 A queue's send that is already waiting for room fails the same way five seconds after the last peer has left.
 

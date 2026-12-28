@@ -16,8 +16,8 @@ The omq.rs client's own error is the `source` of `Endpoint`, so the client's typ
 
 | Variant | When |
 |---|---|
-| `Endpoint` | a socket could not bind or dial its address, such as a port another process holds at [startup](./startup.md), or an address the client refuses |
-| `Send` | a message could not leave: a publish its own subscription would receive back, a publish to a peer that only sends, an answer to a peer that has gone ("no route to peer"), a [header](../wire/headers.md) the text frame cannot carry, or, on the bind side, no peer within five seconds |
+| `Endpoint` | a socket could not bind or dial its address, such as a port another process holds at [startup](./startup.md), or an address that is wrong in itself, such as one with no port |
+| `Send` | a message could not leave: a peer's [name](./endpoint/connect.md) nobody knew within five seconds, a publish its own subscription would receive back, a publish to a peer that only sends, an answer to a peer that has gone ("no route to peer"), a [header](../wire/headers.md) the text frame cannot carry, or, on the bind side, no peer within five seconds |
 | `Receive` | an open subscription failed to receive |
 | `Wire` | a peer sent frames that do not follow the [wire layout](../wire/index.md) |
 | `RequestTimeout` | a [request](../request-reply/index.md) got no answer within its timeout; one already on the wire may still run |

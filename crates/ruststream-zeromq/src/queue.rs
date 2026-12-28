@@ -85,12 +85,13 @@ use ruststream::{
     Subscriber, Take,
 };
 use tokio::sync::OnceCell;
+use tokio::time::Instant;
 
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
 use crate::common::{
     Attached, BATCH_MAX_WAIT, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Outlet, OwnListener,
-    PublisherSlot, Sender, SharedLifecycle, Unsent, WireSubscriber, dials_the_sender,
+    PEER_WINDOW, PublisherSlot, Sender, SharedLifecycle, Unsent, WireSubscriber, dials_the_sender,
     returns_to_subscription, send,
 };
 use crate::endpoint::{Bind, Connect, Endpoint, EndpointRole, ZmqEndpoint};
@@ -453,7 +454,7 @@ impl<Role, Env: Envelope> ConnectedZmqQueue<Role, Env> {
         self.lifecycle.ensure_open()?;
         #[cfg(feature = "testing")]
         if let Some(bus) = self.lifecycle.in_process_bus() {
-            let slot = self.lifecycle.attach_in_process(name).await?;
+            let held = self.lifecycle.attach_in_process(name).await?;
             let envelope = self.envelope.clone();
             let (rx, registration) = bus.subscribe(name, move |message| {
                 envelope::read(&envelope, Pattern::PushPull, message)
@@ -463,19 +464,19 @@ impl<Role, Env: Envelope> ConnectedZmqQueue<Role, Env> {
                 DeliveryReceiver::InProcess {
                     rx,
                     registration,
-                    _slot: slot,
+                    _held: held,
                 },
             ));
         }
         let lifecycle = Arc::clone(&self.lifecycle);
         let subscription = name.to_owned();
         let read_ahead = self.read_ahead;
-        let (socket, slot) = self
+        let (socket, held) = self
             .lifecycle
             .on_runtime(async move {
                 let socket = lifecycle.socket(SocketType::Pull, read_ahead);
-                let slot = lifecycle.attach_receiver(&socket, &subscription).await?;
-                Ok((socket, slot))
+                let held = lifecycle.attach_receiver(&socket, &subscription).await?;
+                Ok((socket, held))
             })
             .await?;
         Ok(ZmqSubscriber::from_parts(
@@ -486,7 +487,7 @@ impl<Role, Env: Envelope> ConnectedZmqQueue<Role, Env> {
                     envelope: self.envelope.clone(),
                     pattern: Pattern::PushPull,
                 },
-                _slot: slot,
+                _held: held,
             },
         ))
     }
@@ -682,7 +683,7 @@ pub struct ZmqQueuePublisher<Env = Frames> {
 }
 
 /// Attaches a PUSH socket per the endpoint's side, or its in-process counterpart.
-async fn attach(lifecycle: &SharedLifecycle) -> Result<Attached, ZmqError> {
+async fn attach(lifecycle: &SharedLifecycle, deadline: Instant) -> Result<Attached, ZmqError> {
     #[cfg(feature = "testing")]
     if let Some(bus) = lifecycle.in_process_bus() {
         let local = lifecycle
@@ -702,7 +703,7 @@ async fn attach(lifecycle: &SharedLifecycle) -> Result<Attached, ZmqError> {
                 return Ok((outlet, None, true));
             }
             let socket = attaching.socket(SocketType::Push, DEFAULT_READ_AHEAD);
-            let attachment = attaching.attach_sender(&socket).await?;
+            let attachment = attaching.attach_sender(&socket, deadline).await?;
             let local = attachment
                 .local
                 .map(|listener| listener.subscription.clone());
@@ -754,14 +755,18 @@ impl<Env: Envelope> ZmqQueuePublisher<Env> {
     /// Attaches the socket under the lifecycle's attach lock. One that listens on the endpoint
     /// itself is recorded there, for a subscription of this service that binds it later to make it
     /// give way.
+    ///
+    /// The clock of a dial starts before the lock: publishes that wait their turn here share the
+    /// window, and none waits it in full once more.
     async fn attach(&self, lifecycle: &SharedLifecycle) -> Result<(), ZmqError> {
+        let deadline = Instant::now() + PEER_WINDOW;
         // Attaches run one at a time under this lock, so the slot found empty stays empty until
         // the socket is installed, without holding the slot across the attach.
         let _attaching = lifecycle.attaching().await;
         if self.push.initialized() {
             return Ok(());
         }
-        let attached = attach(lifecycle).await?;
+        let attached = attach(lifecycle, deadline).await?;
         let listens = lifecycle.listens_here(attached.local.get().is_some());
         let _ = self.push.set(attached);
         if listens {
@@ -823,7 +828,10 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
             attached
         } else {
             if let Err(refused) = self.attach(lifecycle).await {
-                return Err(PublishMessageError::with_message(refused, msg));
+                return Err(PublishMessageError::with_message(
+                    refused.addressed_to(msg.name()),
+                    msg,
+                ));
             }
             self.push.get().expect("the attach installs the socket")
         };
