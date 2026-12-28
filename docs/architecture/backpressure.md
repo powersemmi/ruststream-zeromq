@@ -17,7 +17,7 @@ export const words = {
   "full": ["The queue is full:", "the client stops", "reading that peer"],
   "fills": ["The buffers fill, and", "the TCP window closes"],
   "waits": ["The peer's send", "waits for room"],
-  "pub": ["On PUB/SUB the PUB waits for its slowest matching", "subscriber; a message no filter matches is dropped"]
+  "pub": ["On PUB/SUB the PUB waits for its slowest subscriber", "of any topic; a message no filter matches is dropped"]
 };
 
 # Backpressure
@@ -38,9 +38,9 @@ peer's send waits until the handler catches up. A slow handler slows the sender 
 process's memory stays bounded.
 
 On PUB/SUB the waiting sender is the PUB socket. Its queue per subscriber is bounded too, and
-the PUB waits while a matching subscriber's queue is full, so one slow subscriber holds back the
-messages for all of them. A message no subscriber's filter matches is still dropped, as
-[Queues](zeromq/queues.md) explains.
+the PUB waits while any subscriber's queue is full, so one slow subscriber holds back every topic
+of that address, and one that stops reading stops them until it leaves. A message no subscriber's
+filter matches is still dropped, after waiting its turn, as [Queues](zeromq/queues.md) explains.
 
 The handler takes one message at a time unless the mount site asks for more. `workers(n)` runs
 `n` handlers side by side, and a free worker takes the next message the subscription hands on. ZeroMQ

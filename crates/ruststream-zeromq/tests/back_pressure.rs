@@ -3,6 +3,7 @@
 //! The subject is the transport itself, so these run over real sockets on the loopback: a
 //! subscription is opened and left unpolled, and a publisher sends until a send stops completing.
 
+use std::net::TcpListener;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -127,4 +128,370 @@ async fn an_unread_fanout_subscription_holds_its_publisher_back() {
     );
 
     connected.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_no_filter_matches_waits_behind_an_unread_subscription() {
+    let address = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
+        let port = listener.local_addr().expect("the port").port();
+        format!("tcp://127.0.0.1:{port}")
+    };
+    let publishers = ZmqFanout::new(ZmqEndpoint::bind(address.clone()))
+        .connect()
+        .await
+        .expect("binds");
+    let publisher = publishers.publisher();
+    let body = vec![0_u8; BODY];
+    let send = async |name: &str| {
+        let send = publisher.publish(OutgoingMessage::new(name, body.as_slice()), None);
+        tokio::time::timeout(STALL, send).await.is_ok()
+    };
+    // The first publish binds the address; the subscriber dials after it.
+    assert!(send("nobody").await, "nothing is queued yet");
+    let reader = ZmqFanout::new(ZmqEndpoint::connect(address))
+        .read_ahead(nonzero!(8_usize))
+        .connect()
+        .await
+        .expect("dials");
+    let unread = reader.subscribe("quote").await.expect("subscribes");
+    // The publisher learns the subscriber's filter a moment after it dials.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut accepted = 0;
+    while accepted < CEILING && send("quote").await {
+        accepted += 1;
+    }
+    assert!(accepted < CEILING, "the publisher was never held back");
+    assert!(!send("nobody").await, "the unmatched message did not wait");
+
+    drop(unread);
+}
+
+/// One service publishing two streams, each to a fan-out on an address of its own, while the only
+/// subscriber of the first address has stopped reading.
+mod two_addresses {
+    // The helpers await an application's startup, whose futures are not `Send`; each is driven by
+    // the `block_on` of the test or of the subscriber's thread.
+    #![allow(clippy::future_not_send)]
+
+    use std::convert::Infallible;
+    use std::net::TcpListener;
+    use std::thread;
+
+    use ruststream::runtime::RunningApp;
+    use ruststream_zeromq::fanout::prelude::*;
+    use ruststream_zeromq::{ZmqQueue, ZmqQueuePublish};
+    use serde::{Deserialize, Serialize};
+    use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+    use tokio::time::{sleep, timeout};
+
+    use super::*;
+
+    /// Jobs of the second stream, each a publish to the second address.
+    const JOBS: usize = 1_000;
+    /// Jobs for the one handler of both streams: far more than the stuck address takes.
+    const JOBS_OF_BOTH: usize = 20_000;
+    /// The size of one published event.
+    const PAD: usize = 1024;
+
+    #[derive(Deserialize, Serialize, Outgoing)]
+    struct Job {
+        n: u64,
+    }
+
+    #[derive(Deserialize, Serialize, Outgoing)]
+    struct Event {
+        n: u64,
+        pad: String,
+    }
+
+    fn event(n: u64) -> Event {
+        Event {
+            n,
+            pad: "x".repeat(PAD),
+        }
+    }
+
+    /// Where a service reports the numbers of what it handled.
+    #[derive(Clone)]
+    struct Seen(UnboundedSender<u64>);
+
+    #[derive(OutSlot)]
+    #[publishes(Event)]
+    struct Quotes;
+
+    #[derive(OutSlot)]
+    #[publishes(Event)]
+    struct Alerts;
+
+    #[subscriber("jobs")]
+    async fn quote(
+        job: &Job,
+        ctx: &mut Context<'_, (), Seen>,
+        Out(quotes): Out<impl Publisher, Quotes>,
+    ) -> HandlerOutcome {
+        match quotes.message(&event(job.n)).to("quote").publish().await {
+            Ok(()) => {
+                // The test stops listening once it has seen the stream stand.
+                let _ = ctx.state().0.send(job.n);
+                HandlerOutcome::ack()
+            }
+            Err(_) => HandlerOutcome::retry(),
+        }
+    }
+
+    #[subscriber("jobs")]
+    async fn alert(job: &Job, Out(alerts): Out<impl Publisher, Alerts>) -> HandlerOutcome {
+        match alerts.message(&event(job.n)).to("alert").publish().await {
+            Ok(()) => HandlerOutcome::ack(),
+            Err(_) => HandlerOutcome::retry(),
+        }
+    }
+
+    #[subscriber("jobs")]
+    async fn quote_and_alert(
+        job: &Job,
+        Out(quotes): Out<impl Publisher, Quotes>,
+        Out(alerts): Out<impl Publisher, Alerts>,
+    ) -> HandlerOutcome {
+        if quotes
+            .message(&event(job.n))
+            .to("quote")
+            .publish()
+            .await
+            .is_err()
+            || alerts
+                .message(&event(job.n))
+                .to("alert")
+                .publish()
+                .await
+                .is_err()
+        {
+            return HandlerOutcome::retry();
+        }
+        HandlerOutcome::ack()
+    }
+
+    #[subscriber("quote")]
+    async fn stuck(_event: &Event) -> HandlerOutcome {
+        std::future::pending::<()>().await;
+        HandlerOutcome::ack()
+    }
+
+    #[subscriber("alert")]
+    async fn read_alerts(event: &Event, ctx: &mut Context<'_, (), Seen>) -> HandlerOutcome {
+        ctx.state().0.send(event.n).expect("the test listens");
+        HandlerOutcome::ack()
+    }
+
+    fn address() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
+        let port = listener.local_addr().expect("the port").port();
+        format!("tcp://127.0.0.1:{port}")
+    }
+
+    /// The publishing service: one handler a stream, or one handler for both. The handler of the
+    /// quotes alone reports each job it has published to `published`.
+    async fn publishing(at: &Addresses, one_handler: bool, published: Seen) -> RunningApp {
+        let quotes = ZmqFanout::new(ZmqEndpoint::bind(at.quotes.clone())).bindable();
+        let to_quotes = quotes.bind(Publish);
+        let alerts = ZmqFanout::new(ZmqEndpoint::bind(at.alerts.clone())).bindable();
+        let to_alerts = alerts.bind(Publish);
+        let jobs = ZmqQueue::new(ZmqEndpoint::bind(at.quote_jobs.clone()));
+        let app = RustStream::new(AppInfo::new("market", "0.0.0"))
+            .on_startup(async move |()| Ok::<_, Infallible>(published));
+        let app = if one_handler {
+            app.with_broker(jobs, |b| {
+                b.include(quote_and_alert)
+                    .out(Quotes, to_quotes)
+                    .out(Alerts, to_alerts)
+            })
+        } else {
+            let more_jobs = ZmqQueue::new(ZmqEndpoint::bind(at.alert_jobs.clone()));
+            app.with_broker(jobs, |b| b.include(quote).out(Quotes, to_quotes))
+                .with_broker(more_jobs, |b| b.include(alert).out(Alerts, to_alerts))
+        };
+        app.register_broker(quotes)
+            .register_broker(alerts)
+            .start()
+            .await
+            .expect("the service starts")
+    }
+
+    /// A service that subscribes by dialing `address`.
+    macro_rules! subscribing {
+        ($address:expr, $handler:ident, $state:expr) => {{
+            // A subscription that dials names where its retry copies go.
+            let retries = ZmqQueue::new(ZmqEndpoint::bind("tcp://127.0.0.1:0")).bindable();
+            let copies = retries.bind(ZmqQueuePublish);
+            RustStream::new(AppInfo::new("desk", "0.0.0"))
+                .on_startup(async move |()| Ok::<_, Infallible>($state))
+                .with_broker(ZmqFanout::new(ZmqEndpoint::connect($address)), |b| {
+                    b.include($handler).out_retry(copies).to("retries")
+                })
+                .register_broker(retries)
+                .start()
+                .await
+                .expect("the service starts")
+        }};
+    }
+
+    struct Addresses {
+        quotes: String,
+        alerts: String,
+        quote_jobs: String,
+        alert_jobs: String,
+    }
+
+    /// The only subscriber of the first address, in a runtime of its own, so that ending the
+    /// runtime is its process going away.
+    fn stuck_subscriber(at: String) -> (oneshot::Sender<()>, thread::JoinHandle<()>) {
+        let (leave, left) = oneshot::channel::<()>();
+        let process = thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+            let app = runtime.block_on(async move { subscribing!(at, stuck, ()) });
+            let _ = runtime.block_on(left);
+            std::mem::forget(app);
+            runtime.shutdown_timeout(Duration::from_secs(1));
+        });
+        (leave, process)
+    }
+
+    /// Sends a job; `false` once the queue has no room for it within [`STALL`].
+    async fn feed<P>(jobs: &P, n: u64) -> bool
+    where
+        P: Publisher<Options = ()>,
+        P::Error: std::fmt::Debug,
+    {
+        let body = serde_json::to_vec(&Job { n }).expect("encodes");
+        let send = jobs.publish(OutgoingMessage::new("jobs", body.as_slice()), None);
+        timeout(STALL, send)
+            .await
+            .map(|sent| sent.expect("sends"))
+            .is_ok()
+    }
+
+    /// How many numbered events arrive until `wanted` have, or none has for [`STALL`]. The
+    /// warm-up's zeroes do not count.
+    async fn arrivals(seen: &mut UnboundedReceiver<u64>, wanted: usize) -> usize {
+        let mut count = 0;
+        while count < wanted
+            && let Ok(Some(n)) = timeout(STALL, seen.recv()).await
+        {
+            count += usize::from(n != 0);
+        }
+        count
+    }
+
+    struct Run {
+        /// Jobs of the second stream the service's queue took.
+        fed: usize,
+        /// Alerts that arrived while the subscriber of the quotes was still there.
+        alerts: usize,
+        /// Alerts that arrived once it had left.
+        after_leave: usize,
+    }
+
+    /// Fills the first stream, whose only subscriber never reads, then publishes the second.
+    async fn run(one_handler: bool) -> Run {
+        let at = Addresses {
+            quotes: address(),
+            alerts: address(),
+            quote_jobs: address(),
+            alert_jobs: address(),
+        };
+        let (published_tx, mut published) = mpsc::unbounded_channel();
+        let service = publishing(&at, one_handler, Seen(published_tx)).await;
+        let (leave, quotes_process) = stuck_subscriber(at.quotes.clone());
+        let (alerts_tx, mut alerts_seen) = mpsc::unbounded_channel();
+        let desk = subscribing!(at.alerts.clone(), read_alerts, Seen(alerts_tx));
+
+        let queue = async |at: &str| {
+            ZmqQueue::new(ZmqEndpoint::connect(at.to_owned()))
+                .connect()
+                .await
+                .expect("dials")
+        };
+        let first = queue(&at.quote_jobs).await;
+        let second = queue(if one_handler {
+            &at.quote_jobs
+        } else {
+            &at.alert_jobs
+        })
+        .await;
+        let (first_jobs, second_jobs) = (first.publisher(), second.publisher());
+
+        // The reader of the alerts has joined once a warm-up event reaches it. The stuck one
+        // reports nothing, so it is given time beyond that.
+        loop {
+            assert!(feed(&first_jobs, 0).await && feed(&second_jobs, 0).await);
+            if timeout(Duration::from_millis(100), alerts_seen.recv())
+                .await
+                .is_ok()
+            {
+                break;
+            }
+        }
+        sleep(Duration::from_millis(500)).await;
+        while timeout(Duration::from_millis(300), alerts_seen.recv())
+            .await
+            .is_ok()
+        {}
+
+        // With one handler there is one stream of jobs, and every job is both publishes.
+        if !one_handler {
+            let mut n = 1;
+            while n < 100_000 && feed(&first_jobs, n as u64).await {
+                n += 1;
+            }
+            // The stream stands once its handler finishes no more of the jobs sent. The jobs are no
+            // sign of it: they are small, and the kernel's buffers alone may hold all of them.
+            let sent = n - 1;
+            assert!(
+                arrivals(&mut published, sent).await < sent,
+                "the first stream never stood"
+            );
+        }
+
+        let wanted = if one_handler { JOBS_OF_BOTH } else { JOBS };
+        let feeding = async {
+            for n in 1..=wanted {
+                if !feed(&second_jobs, n as u64).await {
+                    return n - 1;
+                }
+            }
+            wanted
+        };
+        let (fed, alerts) = tokio::join!(feeding, arrivals(&mut alerts_seen, wanted));
+
+        leave.send(()).expect("the subscriber waits");
+        quotes_process.join().expect("it left");
+        let after_leave = arrivals(&mut alerts_seen, fed - alerts).await;
+
+        desk.shutdown().await.expect("stops");
+        service.shutdown().await.expect("stops");
+        Run {
+            fed,
+            alerts,
+            after_leave,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stuck_subscriber_of_one_address_does_not_stop_another() {
+        let run = run(false).await;
+        assert_eq!((run.fed, run.alerts), (JOBS, JOBS));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_handler_of_both_addresses_stands_at_the_stuck_one() {
+        let run = run(true).await;
+        assert!(
+            run.alerts < run.fed,
+            "all {} alerts passed the stuck address",
+            run.fed
+        );
+        assert_eq!(run.after_leave, run.fed - run.alerts, "once it has left");
+    }
 }

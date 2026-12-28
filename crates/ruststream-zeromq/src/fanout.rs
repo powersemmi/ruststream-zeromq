@@ -237,9 +237,11 @@ impl<Role, Env: Envelope> ZmqFanout<Role, Env> {
     /// waits: a handler slower than the wire slows the sender down rather than growing this
     /// process's memory.
     ///
-    /// On PUB/SUB the sender that is held back is the PUB socket, and it waits for its slowest
-    /// matching subscriber: the socket queues a message for each matching peer, and a send waits
-    /// while one of those queues is full.
+    /// On PUB/SUB the sender that is held back is the PUB socket, and it waits for the slowest
+    /// subscriber of its address, whatever that subscriber's topic. A subscriber that stops reading
+    /// stops the publishes of every topic on the address until it leaves; a message no filter
+    /// matches is dropped, after waiting its turn. Streams that must not stand behind one another
+    /// take an address, and so a `ZmqFanout`, each.
     ///
     /// # Examples
     ///
@@ -637,8 +639,8 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
             None
         };
         let sent = match &attached.socket {
-            // A PUB socket takes a message no subscriber matches and drops it, as the pattern
-            // drops it, so a send waits only for a slow matching subscriber.
+            // A PUB socket drops a message no subscriber matches, as the pattern does. A send
+            // waits while any subscriber's queue is full, a message nobody matches included.
             Sender::Socket(outlet) => send(&outlet.socket, attached.waits(), name, frames)
                 .await
                 .map_err(|unsent| {

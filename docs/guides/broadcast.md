@@ -75,8 +75,10 @@ A service that announces to its own subscription loses nothing to this: its publ
 
 A watcher reads at most [`read_ahead`](../components/subscriptions/read-ahead.md) deliveries ahead of its handler, 1000 by default.
 Past that the client stops reading that peer, and the socket buffers fill.
-The publisher then waits for the slowest watcher whose prefix matches.
+The publisher then waits for the slowest watcher of the address, whatever prefix that watcher reads.
 So a slow watcher slows the announcer down instead of losing announcements.
+A watcher that stops reading stops every announcement on that address until it leaves.
+Announcements that must go on regardless take an address, and so a [`ZmqFanout`](../components/broker/zmq-fanout.md), of their own.
 
 ## Retries on a fan-out
 
