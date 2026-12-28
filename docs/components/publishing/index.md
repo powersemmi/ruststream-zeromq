@@ -35,7 +35,7 @@ The window is a constant of the crate, and a publish into a queue with room neve
 
 Who receives the message is the pattern's rule.
 On [`ZmqQueue`](../broker/zmq-queue.md) one peer takes it, in turn.
-On [`ZmqFanout`](../broker/zmq-fanout.md) every subscriber whose filter is a prefix of the name takes a copy, a PUB waits for its slowest matching subscriber, and a message no subscriber matches is dropped without an error.
+On [`ZmqFanout`](../broker/zmq-fanout.md) every subscriber whose filter is a prefix of the name takes a copy, a PUB waits for its slowest subscriber of any topic, and a message no subscriber matches is dropped without an error.
 On [`ZmqRpc`](../broker/zmq-rpc.md) the publisher sends [replies](../request-reply/responders.md) only, and a request goes through [`request`](../request-reply/index.md).
 A publish is one send of one message, and every publish is safe to cancel, as [Cancellation](./cancellation.md) describes.
 

@@ -82,7 +82,8 @@ A message the dying connection had already taken goes with it.
 A subscription reads at most [`read_ahead`](../components/subscriptions/read-ahead.md) deliveries ahead of its handler, 1000 by default.
 Past that bound the client stops reading that peer, the socket buffers fill, and the sender waits.
 So a slow handler slows the sender down instead of growing the memory of the service.
-On PUB/SUB the waiting sender is the publisher, held back by its slowest matching subscriber.
+On PUB/SUB the waiting sender is the publisher, held back by the slowest subscriber of the address, whatever its topic.
+A subscriber that stops reading stops every topic of that address until it leaves, so a stream that has to stand alone gets [an address of its own](../components/broker/zmq-fanout.md).
 The bound is set per broker, here from `ZMQ_READ_AHEAD`.
 
 ## Security

@@ -76,8 +76,10 @@ import TabItem from '@theme/TabItem';
 
 观察者最多领先处理器 [`read_ahead`](../components/subscriptions/read-ahead.md) 次投递读取，默认 1000。
 超出后客户端停止读取该对端，套接字缓冲区随之填满。
-这时发布者等待前缀匹配的观察者中最慢的那一个。
+这时发布者等待该地址上最慢的观察者，不论它订阅的是哪个前缀。
 因此慢观察者会让通告方放慢，而不会丢失通告。
+停止读取的观察者会让该地址上的所有通告停下来，直到它离开。
+不能因此停下的通告应使用单独的地址，也就是单独的 [`ZmqFanout`](../components/broker/zmq-fanout.md)。
 
 ## 广播上的重试 {/* #retries-on-a-fan-out */}
 

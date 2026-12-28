@@ -9,12 +9,14 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::{FutureExt, StreamExt, poll};
-use omq_tokio::{Context, Options, SocketType};
+use omq_tokio::{Context, Message, Options, Socket, SocketType};
 use ruststream::{
     Broker, BytesMut, IncomingMessage, OutgoingMessage, Publisher, Subscribe, Subscriber,
 };
-use ruststream_zeromq::{ZmqEndpoint, ZmqQueue};
+use ruststream_zeromq::fanout::ZmqFanoutPublisher;
+use ruststream_zeromq::{ZmqEndpoint, ZmqFanout, ZmqQueue};
 use tokio::sync::mpsc;
 
 /// A guard against a hang, never a synchronization point: every wait below ends on an event.
@@ -177,4 +179,135 @@ async fn a_publish_dropped_after_its_subscription_closed_sends_nothing() {
         .now_or_never()
         .expect("a publish to a subscription that listens waits for nothing")
         .expect("the subscription takes it");
+}
+
+fn number(message: &Message) -> u64 {
+    let payload = message.part_slice(2).expect("a payload");
+    u64::from_be_bytes(payload[..8].try_into().expect("a number"))
+}
+
+fn subscriber_socket() -> Socket {
+    let options = Options::default().recv_hwm(1).linger(Duration::ZERO);
+    Context::current().socket(SocketType::Sub, options)
+}
+
+/// Publishes to `stuck`, which does not read, and to `healthy`, which reads all the time, until a
+/// publish has to be given up, then holds that neither of them ever gets it.
+async fn a_dropped_fanout_publish_reaches_nobody(
+    publisher: &ZmqFanoutPublisher,
+    stuck: Socket,
+    healthy: Option<Socket>,
+) {
+    let publish = |n: u64| {
+        let mut body = BytesMut::zeroed(1 << 16);
+        body[..8].copy_from_slice(&n.to_be_bytes());
+        publisher.publish(OutgoingMessage::produced("jobs", body), None)
+    };
+    // Warm up: a subscriber's filter has reached the publisher once it has received.
+    for socket in std::iter::once(&stuck).chain(&healthy) {
+        loop {
+            publish(0).await.expect("publishes");
+            if tokio::time::timeout(Duration::from_millis(100), socket.recv())
+                .await
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+
+    let (tx, mut seen) = mpsc::unbounded_channel();
+    let reading = healthy.is_some();
+    if let Some(healthy) = healthy {
+        tokio::spawn(async move {
+            while let Ok(message) = healthy.recv().await {
+                if tx.send(number(&message)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let mut dropped = 1;
+    while let Ok(sent) = tokio::time::timeout(Duration::from_secs(1), publish(dropped)).await {
+        sent.expect("publishes");
+        dropped += 1;
+        assert!(
+            dropped < 4096,
+            "the stuck subscriber never applied back-pressure"
+        );
+    }
+
+    // The stuck one reads again, and one more message is published behind the dropped one.
+    let drain = async {
+        let mut copies = 0;
+        loop {
+            let got = number(&stuck.recv().await.expect("receives"));
+            copies += usize::from(got == dropped);
+            if got > dropped {
+                break copies;
+            }
+        }
+    };
+    let (copies, last) =
+        tokio::time::timeout(GUARD, async { tokio::join!(drain, publish(dropped + 1)) })
+            .await
+            .expect("the publisher goes on");
+    last.expect("publishes");
+    assert_eq!(copies, 0, "the subscriber that had stopped received it");
+    if reading {
+        let mut copies = 0;
+        loop {
+            let got = tokio::time::timeout(GUARD, seen.recv())
+                .await
+                .expect("the last message arrives")
+                .expect("the reader runs");
+            copies += usize::from(got == dropped);
+            if got > dropped {
+                break;
+            }
+        }
+        assert_eq!(copies, 0, "the subscriber that was reading received it");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_publish_of_a_binding_fanout_sends_nothing() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a free port")
+        .local_addr()
+        .expect("its address")
+        .port();
+    let address = format!("tcp://127.0.0.1:{port}");
+    let connected = ZmqFanout::new(ZmqEndpoint::bind(address.clone()))
+        .connect()
+        .await
+        .expect("connects");
+    let publisher = connected.publisher();
+    // The first publish binds the address, so the subscribers can dial it.
+    publisher
+        .publish(
+            OutgoingMessage::produced("jobs", BytesMut::from(&b"attach"[..])),
+            None,
+        )
+        .await
+        .expect("publishes");
+    let (stuck, healthy) = (subscriber_socket(), subscriber_socket());
+    for socket in [&stuck, &healthy] {
+        socket.subscribe(Bytes::new()).await.expect("subscribes");
+        socket.connect(address.as_str()).await.expect("dials");
+    }
+    a_dropped_fanout_publish_reaches_nobody(&publisher, stuck, Some(healthy)).await;
+}
+
+/// A publisher that dials has one address, and so one subscriber, which listens there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_publish_of_a_dialing_fanout_sends_nothing() {
+    let stuck = subscriber_socket();
+    stuck.subscribe(Bytes::new()).await.expect("subscribes");
+    let address = stuck.bind("tcp://127.0.0.1:0").await.expect("binds");
+    let connected = ZmqFanout::new(ZmqEndpoint::connect(address.to_string()))
+        .connect()
+        .await
+        .expect("connects");
+    a_dropped_fanout_publish_reaches_nobody(&connected.publisher(), stuck, None).await;
 }

@@ -21,7 +21,15 @@ This is the slow joiner of ZeroMQ.
 A publisher that reaches a subscription of its own service reads that subscription's filter before its first send, so inside one service nothing is lost to it.
 
 The policy is [`ZmqFanoutPublish`](api:ruststream_zeromq::fanout::ZmqFanoutPublish), offered as `Publish` by [`fanout::prelude`](api:ruststream_zeromq::fanout::prelude).
-A PUB socket is held back by its slowest matching subscriber, as [`read_ahead`](../subscriptions/read-ahead.md) describes.
+A PUB socket waits for the slowest subscriber of its address, whatever that subscriber's topic, as [`read_ahead`](../subscriptions/read-ahead.md) describes.
+A subscriber that stops reading stops the publishes of every topic on that address until it leaves.
+A message that no subscription matches is still dropped, and it waits its turn all the same.
+
+Streams that must not stand behind one another take an address each, and so a `ZmqFanout` each.
+A subscriber that stops reading then holds back the publishes to its own address alone.
+A handler that publishes to both addresses still stands at the held one, and what it would publish after that waits with it.
+A handler that must not stand in a publish gives it up with a timeout of its own, `tokio::time::timeout`: the [dropped publish](../publishing/cancellation.md) has sent nothing.
+The other topics of that address stay held.
 
 A [retry copy](../settlement/retries.md) on a fan-out the subscription binds goes back to that subscription's listener and reaches the audience the original had.
 A subscription that dials reads from a publisher that takes nothing back, so its mount site names where the copies go, as on [`ZmqQueue`](./zmq-queue.md).

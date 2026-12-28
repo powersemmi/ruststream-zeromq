@@ -41,8 +41,9 @@ that it stops reading the peer, the frames stay in the kernel's buffers on this 
 sender's, and the peer's send waits.
 
 A PUB send puts the message into the queue of every subscriber whose filter matches, one after
-another. The crate sets `xpub_nodrop`, so the PUB waits for its slowest matching subscriber and
-nothing is dropped for a slow one. A message that matches no filter is dropped without an error.
+another. The crate sets `xpub_nodrop`, so nothing is dropped for a slow one: the PUB waits for the
+slowest subscriber of the address, whatever its topic. A message that matches no filter is dropped
+without an error, after waiting its turn.
 
 A send on the connect side before the peer is up is queued to the peer, up to the high-water
 mark, and delivered when the peer appears. A socket that is dropped still delivers what it
