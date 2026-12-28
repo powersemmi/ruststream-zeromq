@@ -913,7 +913,8 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
     /// Returns [`ZmqError::Send`] when the requester has gone, or when it does not read its
     /// answers. An answer to a full queue waits up to five seconds for room. A requester whose
     /// queue had none for that long is marked, and until it has room again further answers to it
-    /// fail at once. A refused answer comes back with the error.
+    /// fail at once. An answer to a requester that does not read comes back with the error; one
+    /// whose requester has gone does not.
     ///
     /// # Cancel safety
     ///

@@ -23,7 +23,8 @@ Where the copies go follows the side of the endpoint, as [`out_retry`](./out-ret
 
 A delivery reports no [`redelivery_count`](api:ruststream::IncomingMessage::redelivery_count): the framework counts its copies in a header of its own.
 Delivery is at most once, as [Settlement](../../architecture/settlement.md) draws.
-A process that stops loses what its subscriptions had read and not yet handled, and every copy still waiting out its delay.
+A process that stops loses what its subscriptions had read and not yet handled.
+A process that dies also loses every copy still waiting out its delay, and [Retries](./retries.md) says what a graceful stop does with one.
 
 [Retries and dead letters](../../guides/retries.md) retries jobs and parks failed invoices on a transport that delivers at most once.
 
