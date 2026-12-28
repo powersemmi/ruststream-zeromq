@@ -4,6 +4,7 @@
 #[cfg(feature = "asyncapi")]
 mod bindings;
 mod common;
+mod dial;
 mod endpoint;
 pub mod envelope;
 mod error;

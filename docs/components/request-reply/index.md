@@ -16,7 +16,8 @@ A handler bounds its slot `Out<impl RequestReply>`, and the mount site binds `Zm
 The request goes to the broker directly, past the slot's transforms and the app's publish layers.
 
 Each request opens a DEALER socket of its own and dials the broker's endpoint, with the frames [Identity frame](../wire/identity.md) shows.
-The dial returns at once, and the request is queued to the broker's endpoint until its peer is up; an address the client refuses returns [`ZmqError::Endpoint`](../broker/errors.md).
+The request is queued to the broker's endpoint until its peer is up; an address that is wrong in itself returns [`ZmqError::Endpoint`](../broker/errors.md) at once.
+A name nobody knows yet is looked up again until it is found, inside the timeout: nothing is queued meanwhile, and a name that stays unknown ends the call with `RequestTimeout`.
 The request carries a `correlation-id` header: the one the caller set, or a fresh one.
 The DEALER keeps reading until an answer carries the same id, and the call returns that answer as a [`ZmqMessage`](api:ruststream_zeromq::ZmqMessage), which the handler decodes.
 With no matching answer within the timeout, the call returns `ZmqError::RequestTimeout`.

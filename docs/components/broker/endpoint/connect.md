@@ -18,6 +18,14 @@ A subscription that dials reads from the sending end of its pattern, a ventilato
 So once a subscription of this service has dialed the endpoint, a publish through the same `ZmqQueue` or `ZmqFanout` is refused with [`ZmqError::Send`](../errors.md), naming the subscription.
 For the same reason a dialing subscription's [retry copies](../../settlement/out-retry.md) go where its mount site names.
 
+The endpoint may name a peer that no resolver knows yet, as a service in Docker Compose or Kubernetes does before it is up.
+A subscription opens on it, waiting five seconds at most for the first lookup, and dials again in the background, 100 ms later at first and twice as long each time, up to 10 seconds.
+Each lookup that finds nothing is logged as a warning with the endpoint; the dialing ends with the subscription and with the broker.
+A publish to such a name is not queued: it waits five seconds for the name and fails with [`ZmqError::Send`](../errors.md), the message inside.
+A [request](../../request-reply/index.md) looks the name up within its own timeout.
+An address that is wrong in itself, such as `tcp://sink` with no port, fails with [`ZmqError::Endpoint`](../errors.md).
+Once a name is found the client keeps it and looks it up again at every reconnect, so a peer that moves is followed.
+
 A broker that only publishes, such as a worker's link to the sink that collects its results, dials and sends as usual.
 
 [Pipelines with PUSH/PULL](../../../guides/pipelines.md) runs workers that dial both the ventilator and the sink.

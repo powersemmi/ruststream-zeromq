@@ -96,6 +96,7 @@ import TabItem from '@theme/TabItem';
 ## Таймауты
 
 Если ответ не пришёл за `ASK_TIMEOUT`, `request` возвращает ошибку [`ZmqError::RequestTimeout`](../components/broker/errors.md).
+В этот предел входит и поиск имени сервиса: если имя ещё никому не известно, вызов заканчивается так же и ничего не отправляет.
 Тогда `check` возвращает [`retry_after(ASK_AGAIN)`](../components/settlement/retries.md), и заказ возвращается через десять секунд.
 `max_attempts` ограничивает число попыток тремя.
 Это паттерн Lazy Pirate из [руководства ZeroMQ](https://zguide.zeromq.org/docs/chapter4/#Client-Side-Reliability-Lazy-Pirate-Pattern), только попытки считает фреймворк.

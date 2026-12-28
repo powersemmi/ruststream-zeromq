@@ -97,6 +97,7 @@ ROUTER 套接字知道每个请求来自哪个对端。
 ## 超时 {/* #timeouts */}
 
 在 `ASK_TIMEOUT` 内没有得到答案的请求以 [`ZmqError::RequestTimeout`](../components/broker/errors.md) 失败。
+这个时限包含对服务名称的查询：名称尚无人知晓时，调用同样以此结束，什么都不会发出。
 这时 `check` 返回 `retry_after(ASK_AGAIN)`，订单在十秒后回来。
 `max_attempts` 把尝试次数限制为三次。
 这就是 [ZeroMQ 指南](https://zguide.zeromq.org/docs/chapter4/#Client-Side-Reliability-Lazy-Pirate-Pattern)中的 Lazy Pirate 模式，由框架负责计数。

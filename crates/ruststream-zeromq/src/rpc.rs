@@ -132,6 +132,7 @@ use crate::common::{
     DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Read, SharedLifecycle, Waits, WireSubscriber,
     send,
 };
+use crate::dial;
 use crate::endpoint::{Endpoint, EndpointRole, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frame, Frames, Pattern};
 use crate::error::ZmqError;
@@ -661,7 +662,7 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
         self.shared.lifecycle.ensure_open()?;
         #[cfg(feature = "testing")]
         if let Some(bus) = self.shared.lifecycle.in_process_bus() {
-            let slot = self.shared.lifecycle.attach_in_process(name).await?;
+            let held = self.shared.lifecycle.attach_in_process(name).await?;
             let envelope = self.envelope.clone();
             let (rx, registration) =
                 bus.subscribe(name, move |message| read_request(&envelope, message));
@@ -675,7 +676,7 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
                     rx: DeliveryReceiver::InProcess {
                         rx,
                         registration,
-                        _slot: slot,
+                        _held: held,
                     },
                 },
             });
@@ -683,13 +684,13 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
         let lifecycle = Arc::clone(&self.shared.lifecycle);
         let subscription = name.to_owned();
         let read_ahead = self.read_ahead;
-        let (socket, slot) = self
+        let (socket, held) = self
             .shared
             .lifecycle
             .on_runtime(async move {
                 let socket = lifecycle.socket(SocketType::Router, read_ahead);
-                let slot = lifecycle.attach_receiver(&socket, &subscription).await?;
-                Ok((socket, slot))
+                let held = lifecycle.attach_receiver(&socket, &subscription).await?;
+                Ok((socket, held))
             })
             .await?;
         // One responder ROUTER per pattern instance: replies route through it. A responder that
@@ -713,7 +714,7 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
                     reader: Requests {
                         envelope: self.envelope.clone(),
                     },
-                    _slot: slot,
+                    _held: held,
                 },
             },
         })
@@ -980,6 +981,11 @@ impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
     /// run, and an answer that comes after the end of the call reaches no one. A request sent
     /// again can therefore run twice.
     ///
+    /// The lookup of a peer's name is inside `timeout` too: a name nobody knows yet is looked up
+    /// again until the time is out, and nothing is sent. A lookup the system resolver is still
+    /// making when the call ends cannot be interrupted: it runs out on one of the client's
+    /// resolver threads, four per process, and its answer is dropped.
+    ///
     /// # Cancel safety
     ///
     /// Cancel-safe in that nothing outlives it: dropping the future closes the DEALER this request
@@ -1003,15 +1009,13 @@ impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
         let dealer = shared
             .lifecycle
             .socket(SocketType::Dealer, DEFAULT_READ_AHEAD);
-        dealer
-            .connect(address.as_str())
-            .await
-            .map_err(|e| ZmqError::Endpoint {
-                endpoint: address.clone(),
-                source: crate::error::box_err(e),
-            })?;
         let (name, request, correlation) = stamped(&self.envelope, msg)?;
+        // The lookup of the peer's name is inside the limit, as the wait for the peer is.
+        let closing = shared.lifecycle.closing();
         let exchange = async {
+            dial::caller(&dealer, &address, None, closing)
+                .await
+                .map_err(|undialed| undialed.into_publish_error(&address, timeout))?;
             send(&dealer, Waits::ForRoom, name, request).await?;
             loop {
                 let reply = dealer
