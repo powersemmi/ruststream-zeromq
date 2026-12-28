@@ -900,6 +900,8 @@ impl PeerWatch {
 pub(crate) enum SendFailure {
     /// No peer attached within the window. The client handed the frames back.
     NoPeer(Message),
+    /// The queue of the peer an answer goes to stayed full. The client handed the frames back.
+    Unread(Message),
     /// The socket is closed.
     Closed,
     /// The socket refused the message for another reason.
@@ -910,6 +912,10 @@ impl SendFailure {
     pub(crate) fn into_unsent(self, name: &str) -> Unsent {
         let (reason, frames) = match self {
             Self::NoPeer(frames) => ("no connected peer".to_owned(), Some(frames)),
+            Self::Unread(frames) => (
+                "the requester does not read its answers: its queue is full".to_owned(),
+                Some(frames),
+            ),
             Self::Closed => ("the socket is closed".to_owned(), None),
             Self::Wire(reason) => (reason, None),
         };

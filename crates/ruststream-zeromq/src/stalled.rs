@@ -1,0 +1,291 @@
+//! The answers of a responder to requesters whose queue is full.
+//!
+//! A ROUTER keeps a queue per requester. A full one is waited on without the lock of the socket,
+//! so the answers to the others go on. A requester whose queue has had no room for the whole of
+//! that wait is marked, and until its queue has room again an answer to it fails at once: a
+//! requester that does not read costs each handler one wait, not one per answer.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::lock::MutexGuard as SocketGuard;
+use omq_tokio::{Message, Socket, TrySendError};
+use tokio::time::timeout;
+
+use crate::common::{PEER_WINDOW, SendFailure, Unsent};
+
+/// The requesters marked as not reading.
+pub(crate) struct Stalled {
+    /// How long an answer waits for room before its requester is marked: the time the crate
+    /// gives a peer to show up, long enough for a requester that pauses over a batch.
+    limit: Duration,
+    /// How many are marked, so that an answer to a queue with room takes no lock for them.
+    marked: AtomicUsize,
+    peers: Mutex<HashSet<Bytes>>,
+}
+
+impl Default for Stalled {
+    fn default() -> Self {
+        Self::waiting(PEER_WINDOW)
+    }
+}
+
+impl Stalled {
+    fn waiting(limit: Duration) -> Self {
+        Self {
+            limit,
+            marked: AtomicUsize::new(0),
+            peers: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Hands `message`, an answer behind its requester's identity, to the ROUTER in `guard`.
+    ///
+    /// A queue with room takes it at once. A full one is waited on for the limit, outside the
+    /// lock, unless its requester is marked already.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: the client takes a message whole or not at all.
+    pub(crate) async fn answer(
+        &self,
+        guard: SocketGuard<'_, Option<Socket>>,
+        name: &str,
+        message: Message,
+    ) -> Result<(), Unsent> {
+        let Some(socket) = guard.as_ref() else {
+            let gone = SendFailure::Wire("no responder subscription is attached".to_owned());
+            return Err(gone.into_unsent(name));
+        };
+        let marked = (self.marked.load(Ordering::Relaxed) != 0).then(|| identity(&message));
+        let failure = match socket.try_send(message) {
+            Ok(()) => {
+                if let Some(requester) = marked {
+                    self.unmark(&requester);
+                }
+                return Ok(());
+            }
+            Err(TrySendError::Full(message)) => {
+                let socket = socket.clone();
+                drop(guard);
+                // Boxed: the client's send future is large, and every publish would carry it.
+                // The allocation is paid only when a queue is full.
+                return Box::pin(self.wait(&socket, name, message)).await;
+            }
+            Err(TrySendError::Closed) => SendFailure::Closed,
+            Err(TrySendError::Error(err)) => SendFailure::Wire(err.to_string()),
+        };
+        Err(failure.into_unsent(name))
+    }
+
+    /// Waits for room in the queue of the requester `message` goes to.
+    async fn wait(&self, socket: &Socket, name: &str, message: Message) -> Result<(), Unsent> {
+        let requester = identity(&message);
+        if self.peers().contains(&requester) {
+            return Err(SendFailure::Unread(message).into_unsent(name));
+        }
+        // A send that is dropped takes its message along, so the client gets a copy.
+        let failure = match timeout(self.limit, socket.send(message.clone())).await {
+            Ok(Ok(())) => {
+                self.unmark(&requester);
+                return Ok(());
+            }
+            Ok(Err(err)) => SendFailure::Wire(err.to_string()),
+            Err(_elapsed) => {
+                self.mark(socket, requester).await;
+                SendFailure::Unread(message)
+            }
+        };
+        Err(failure.into_unsent(name))
+    }
+
+    /// Marks `requester`, and forgets the marked ones that have no connection any more, so the
+    /// marks never outnumber the requesters that have been here since the last one was added.
+    async fn mark(&self, socket: &Socket, requester: Bytes) {
+        // A closed socket lists nobody and answers nobody.
+        let connected = socket.connections().await.unwrap_or_default();
+        let mut peers = self.peers();
+        peers.retain(|marked| connected.iter().any(|peer| peer.identity == *marked));
+        peers.insert(requester);
+        self.marked.store(peers.len(), Ordering::Relaxed);
+    }
+
+    fn unmark(&self, requester: &Bytes) {
+        let mut peers = self.peers();
+        peers.remove(requester);
+        self.marked.store(peers.len(), Ordering::Relaxed);
+    }
+
+    fn peers(&self) -> MutexGuard<'_, HashSet<Bytes>> {
+        // Every write leaves the set whole, so one a panic poisoned is still good.
+        self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The identity frame an answer is addressed by.
+fn identity(message: &Message) -> Bytes {
+    Bytes::copy_from_slice(message.part_slice(0).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::slice;
+    use std::task::Poll;
+    use std::time::Instant;
+
+    use futures::lock::Mutex as SocketMutex;
+    use futures::poll;
+    use omq_tokio::{Context, Options, SocketType};
+    use tokio::task::yield_now;
+
+    use super::*;
+    use crate::common::{DEFAULT_READ_AHEAD, socket};
+
+    const HUNG: Duration = Duration::from_secs(30);
+    const LIMIT: Duration = Duration::from_millis(200);
+
+    struct Responder {
+        router: SocketMutex<Option<Socket>>,
+        address: String,
+    }
+
+    impl Responder {
+        async fn bound() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
+            let address = format!("tcp://{}", listener.local_addr().expect("the port"));
+            drop(listener);
+            let router = socket(&Context::current(), SocketType::Router, DEFAULT_READ_AHEAD);
+            router
+                .bind(address.as_str())
+                .await
+                .expect("the ROUTER binds");
+            Self {
+                router: SocketMutex::new(Some(router)),
+                address,
+            }
+        }
+
+        async fn router(&self) -> Socket {
+            self.router.lock().await.clone().expect("attached")
+        }
+
+        /// A requester that has said hello and reads nothing, and the identity it is known by.
+        async fn requester(&self) -> (Socket, Bytes) {
+            let peer = Context::current().socket(
+                SocketType::Dealer,
+                Options::default().recv_hwm(1).linger(Duration::ZERO),
+            );
+            peer.connect(self.address.as_str()).await.expect("dials");
+            peer.send(Message::single("hello")).await.expect("sends");
+            let hello = self.router().await.recv().await.expect("hears it");
+            let identity = identity(&hello);
+            (peer, identity)
+        }
+
+        async fn answer(&self, stalled: &Stalled, requester: &Bytes) -> Result<(), Unsent> {
+            let message = Message::multipart([requester.clone(), vec![0; 64 * 1024].into()]);
+            stalled
+                .answer(self.router.lock().await, "answer", message)
+                .await
+        }
+
+        /// Answers until one is refused.
+        async fn fill(&self, stalled: &Stalled, requester: &Bytes) -> Unsent {
+            timeout(HUNG, async {
+                loop {
+                    if let Err(refused) = self.answer(stalled, requester).await {
+                        break refused;
+                    }
+                }
+            })
+            .await
+            .expect("the queue fills")
+        }
+
+        /// Waits until the socket no longer lists `requester`.
+        async fn left(&self, requester: &Bytes) {
+            let router = self.router().await;
+            timeout(HUNG, async {
+                while router
+                    .connections()
+                    .await
+                    .expect("open")
+                    .iter()
+                    .any(|peer| peer.identity == *requester)
+                {
+                    yield_now().await;
+                }
+            })
+            .await
+            .expect("the requester is gone");
+        }
+    }
+
+    fn marks(stalled: &Stalled) -> Vec<Bytes> {
+        let marks: Vec<_> = stalled.peers().iter().cloned().collect();
+        assert_eq!(stalled.marked.load(Ordering::Relaxed), marks.len());
+        marks
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requesters_that_come_and_go_leave_no_marks() {
+        let responder = Responder::bound().await;
+        let stalled = Stalled::waiting(LIMIT);
+        for _ in 0..3 {
+            let (peer, requester) = responder.requester().await;
+            let refused = responder.fill(&stalled, &requester).await;
+            assert!(refused.error.to_string().contains("does not read"));
+            assert!(refused.frames.is_some(), "the answer comes back");
+            assert_eq!(marks(&stalled), slice::from_ref(&requester));
+            peer.close().await.expect("leaves");
+            responder.left(&requester).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mark_goes_once_the_queue_has_room() {
+        let responder = Responder::bound().await;
+        let stalled = Stalled::waiting(LIMIT);
+        let (peer, requester) = responder.requester().await;
+        responder.fill(&stalled, &requester).await;
+        timeout(HUNG, async {
+            while !marks(&stalled).is_empty() {
+                peer.recv().await.expect("reads");
+                // Refused while the queue is still full, taken once it has room.
+                let _ = responder.answer(&stalled, &requester).await;
+            }
+        })
+        .await
+        .expect("the mark is cleared");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_requester_that_leaves_ends_the_wait_on_it() {
+        let responder = Responder::bound().await;
+        // Far longer than the test waits: only the departure can end the wait in time.
+        let stalled = Stalled::waiting(HUNG * 4);
+        let (peer, requester) = responder.requester().await;
+        // A queue refused once can have room again a moment later, while the kernel still takes
+        // what it holds. So answers are made until one does not finish when polled. That one
+        // has sent nothing, and it is not polled again before the requester is gone.
+        let began = Instant::now();
+        let waiting = loop {
+            assert!(began.elapsed() < HUNG, "the queue never filled");
+            let mut answer = Box::pin(responder.answer(&stalled, &requester));
+            match poll!(&mut answer) {
+                Poll::Ready(taken) => assert!(taken.is_ok(), "nothing is refused"),
+                Poll::Pending => break answer,
+            }
+            yield_now().await;
+        };
+        peer.close().await.expect("leaves");
+        responder.left(&requester).await;
+        let ended = timeout(HUNG, waiting).await.expect("the wait ends");
+        assert!(ended.is_err(), "nobody is there to take the answer");
+        assert_eq!(marks(&stalled), Vec::<Bytes>::new());
+    }
+}
