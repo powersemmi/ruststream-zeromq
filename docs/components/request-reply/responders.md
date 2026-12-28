@@ -24,6 +24,19 @@ The answer type derives `Outgoing` without a name: a position offers the naming 
 The name in `reply("reply")` is the fallback that the [document](../asyncapi/reply-address.md) reports.
 
 An answer whose requester has gone is refused with `ZmqError::Send`, naming the reply address: its reason is "no route to peer", because the ROUTER holds no peer under that identity.
+The ROUTER keeps a queue for each requester, 1000 messages.
+An answer to a full queue waits for room, so a requester that falls behind holds its handlers back.
+The queue has room again once about half of it has left.
+
+A queue that has had no room for five seconds marks its requester.
+The answer fails with `ZmqError::Send`, whose reason says that the requester does not read.
+Until that queue has room again, every further answer to this requester fails the same way at once.
+So a requester that stops reading costs each handler one wait of five seconds, and the other requesters are answered meanwhile or right after it.
+
+A requester that has fallen behind by more than its queue has to read about half of that queue within five seconds, or its answers begin to fail.
+With the default queue that takes more than 100 answers a second, and more still when they are small.
+A requester that keeps fewer than 1000 requests unanswered at once never fills its queue, however slowly it reads.
+
 A responder addresses no retry copies of its own, so every responder mount names where they go with [`.out_retry(Publish).to("..")`](../settlement/out-retry.md).
 
 [Request and reply](../../guides/request-reply.md) builds a scoring responder with this transform.

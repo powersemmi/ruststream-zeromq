@@ -139,6 +139,7 @@ use crate::error::ZmqError;
 #[cfg(feature = "testing")]
 use crate::in_process::{self, Bus};
 use crate::message::{ZmqMessage, ZmqRequest};
+use crate::stalled::Stalled;
 
 /// The prefix of reply destinations minted by the responder subscription.
 pub(crate) const REPLY_PREFIX: &str = "zmq-reply:";
@@ -265,6 +266,8 @@ pub(crate) struct RpcShared {
     lifecycle: SharedLifecycle,
     /// What replies route through; set when a subscription attaches.
     router_tx: Arc<OnceCell<ReplyRoute>>,
+    /// The requesters that do not read their answers.
+    stalled: Arc<Stalled>,
 }
 
 /// What a reply routes through: the responder's ROUTER send half, or, in process, the transport
@@ -541,6 +544,7 @@ impl<Env: Envelope> ZmqRpc<Env> {
                 Ok::<_, ZmqError>(RpcShared {
                     lifecycle: Arc::new(lifecycle(self.endpoint.clone())),
                     router_tx: Arc::new(OnceCell::new()),
+                    stalled: Arc::default(),
                 })
             })
             .await?
@@ -904,10 +908,17 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
     /// page shows what a publish carries.
     type Options = ();
 
+    /// # Errors
+    ///
+    /// Returns [`ZmqError::Send`] when the requester has gone, or when it does not read its
+    /// answers. An answer to a full queue waits up to five seconds for room. A requester whose
+    /// queue had none for that long is marked, and until it has room again further answers to it
+    /// fail at once. A refused answer comes back with the error.
+    ///
     /// # Cancel safety
     ///
-    /// Cancel-safe. The ROUTER takes an answer whole or not at all, so a publish dropped while it
-    /// waits sends nothing, and the requester waits out its timeout.
+    /// Cancel-safe. The ROUTER takes an answer whole or not at all, so a publish dropped while
+    /// it waits for room sends nothing, and the requester waits out its timeout.
     async fn publish<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
@@ -953,18 +964,25 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
         )?;
         match router {
             ReplyRoute::Router(router) => {
-                let guard = router.lock().await;
-                let Some(socket) = guard.as_ref() else {
-                    return Err(PublishMessageError::new(ZmqError::Send {
-                        name: name.to_owned(),
-                        reason: "no responder subscription is attached".to_owned(),
-                    }));
-                };
-                // A ROUTER with room takes the answer at once; the connect side's rule is the one
-                // that applies, since the peer an answer goes to is attached already.
-                let sent = send(socket, Waits::ForRoom, name, message).await;
-                drop(guard);
-                sent.map_err(|unsent| PublishMessageError::new(unsent.error))
+                // The ROUTER keeps a queue per requester; a full one is waited on outside the
+                // lock, for a limited time.
+                let sent = shared
+                    .stalled
+                    .answer(router.lock().await, name, message)
+                    .await;
+                sent.map_err(|mut unsent| {
+                    // The identity frame addresses the peer and is no part of the envelope.
+                    if let Some(frames) = &mut unsent.frames {
+                        frames.pop_front_payload();
+                    }
+                    envelope::hand_back(
+                        &self.envelope,
+                        Pattern::DealerRouter,
+                        name,
+                        headers,
+                        unsent,
+                    )
+                })
             }
             #[cfg(feature = "testing")]
             ReplyRoute::InProcess(bus) => Ok(bus.reply(&self.envelope, name, message)?),
