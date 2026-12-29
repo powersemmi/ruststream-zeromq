@@ -40,8 +40,9 @@ from there. A
 up to the size the mount site names, or what arrived within 20 milliseconds of the first.
 
 The handler's reply is encoded into a buffer the publisher takes over. The buffer becomes the
-payload frame, and the name and the headers go in frames of their own in front of it, so the
-payload is not copied. A [publisher](../components/publishing/index.md) on the bind side attached its socket at
+payload frame, and the name and the headers go in frames of their own in front of it. A payload of
+up to 62 bytes is copied into the message, where the client keeps it, which is cheaper than a shared
+buffer. When it writes to a socket, the client also gathers small messages into one buffer. A [publisher](../components/publishing/index.md) on the bind side attached its socket at
 startup; one that dials attaches it on its first publish. A send that finds no peer connected yet is queued to the peer when the endpoint dials, and
 delivered when the peer appears; on the bind side it waits up to five seconds for a peer, and
 then fails with an error naming the destination.

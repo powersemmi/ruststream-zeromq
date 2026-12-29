@@ -606,9 +606,9 @@ impl<Env: Envelope> Read for Opens<Env> {
 /// addresses it with a frame of its own (the peer identity a ROUTER routes a reply by).
 ///
 /// The envelope writes into a list this thread keeps for it, so a publish allocates no list of
-/// its own. The payload becomes a
-/// frame as it is: this crate's publishers declare `Take`, so the buffer the framework wrote
-/// arrives here and the frame is made of it.
+/// its own. This crate's publishers declare `Take`, so the buffer the framework wrote arrives here
+/// and the payload frame is made of it, except for a payload of up to 62 bytes, which the client
+/// keeps inside the message and copies there.
 pub(crate) fn write<Env: Envelope>(
     envelope: &Env,
     pattern: Pattern,

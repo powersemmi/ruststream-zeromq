@@ -121,8 +121,8 @@ impl Envelope for Frames {
 }
 
 /// The message [`Frames::seal`] writes, built straight into the client's frames: the name and a
-/// short header frame are held inline and the payload is taken as it is, so the publish copies
-/// nothing beyond the name and allocates no frame of its own.
+/// short header frame are held inline, and so is a payload of up to 62 bytes, copied there. A
+/// longer payload is taken as the buffer it arrived in. The publish allocates no frame of its own.
 pub(crate) fn message(
     front: Option<Bytes>,
     name: &str,
