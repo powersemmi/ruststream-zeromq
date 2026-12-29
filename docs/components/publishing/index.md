@@ -19,7 +19,9 @@ To publish through another broker of the service, the mount site binds the polic
 [Pipelines with PUSH/PULL](../../guides/pipelines.md) publishes a worker's results to a sink this way.
 
 A publish sends the message in its [envelope](../wire/envelopes.md), by default the [three frames](../wire/index.md): its name, its headers and the payload the codec wrote.
-The payload frame is the buffer the codec wrote, so a payload of any size is sent without a copy.
+The payload frame is the buffer the codec wrote, handed to the client without a copy.
+A payload the client keeps inside the message itself, up to 62 bytes, is copied there, which is cheaper than a shared buffer.
+When it writes to a socket, the client also gathers small messages into one buffer.
 A ZMTP send takes the frames and nothing else, so every publisher declares `Options = ()`, and the publish builder carries the core's steps alone.
 A handler body therefore imports `ruststream::prelude::*` alone and bounds its publisher with the capability it needs.
 
