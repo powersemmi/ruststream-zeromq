@@ -63,8 +63,10 @@ shows. A message of two frames is read as a name and a payload with no headers. 
 one frame, what a plain ZeroMQ peer sends, is read as the payload with an empty name, and a SUB
 matches its prefix against that frame. A message of more frames is refused as a wire error.
 
-The payload frame is the buffer the codec wrote, not a copy of it. Each publisher of this crate
-takes the bytes the runtime encoded, and a frame owns its bytes, so the buffer becomes the frame.
+The payload frame is the buffer the codec wrote. Each publisher of this crate takes the bytes the
+runtime encoded, and a frame owns its bytes, so the buffer becomes the frame. A payload the client
+keeps inside the message itself, up to 62 bytes, is copied there, which is cheaper than a shared
+buffer.
 
 ## Requests and replies
 
