@@ -17,6 +17,7 @@ mod stalled;
 // Public, not just re-export sources: each form carries its own prelude.
 pub mod fanout;
 pub mod queue;
+mod requester;
 pub mod rpc;
 
 pub use endpoint::{Bind, Connect, EndpointRole, ZmqEndpoint};
@@ -24,4 +25,5 @@ pub use error::ZmqError;
 pub use fanout::{ConnectedZmqFanout, ZmqFanout, ZmqFanoutPublish, ZmqFanoutPublisher};
 pub use message::{ZmqMessage, ZmqRequest};
 pub use queue::{ConnectedZmqQueue, ZmqQueue, ZmqQueuePublish, ZmqQueuePublisher, ZmqSubscriber};
+pub use requester::{ZmqPendingResponse, ZmqRequester, ZmqRpcRequest};
 pub use rpc::{ConnectedZmqRpc, ZmqRpc, ZmqRpcPublish, ZmqRpcPublisher, ZmqRpcSubscriber};
