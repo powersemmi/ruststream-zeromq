@@ -726,6 +726,45 @@ async fn a_bound_endpoint_without_a_responder_is_not_sent_on_either_transport() 
     }
 }
 
+/// What the client cannot dial before a responder has bound it, a wildcard host or a port the system
+/// chooses, is not sent even where a responder opens within the time, on either transport.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_endpoint_nobody_can_dial_is_not_sent_on_either_transport() {
+    let port = free_address()
+        .rsplit(':')
+        .next()
+        .expect("a port")
+        .to_owned();
+    for (address, refused) in [
+        (format!("tcp://*:{port}"), true),
+        ("tcp://127.0.0.1:*".to_owned(), false),
+    ] {
+        for connected in both_without_a_responder(&address).await {
+            let asking = Request::default()
+                .timeout(SHORT)
+                .pair(&connected)
+                .await
+                .expect("pairs");
+            let mut asked = pin!(send(&asking, "echo", b"ask"));
+            let asked = match poll!(asked.as_mut()) {
+                Poll::Ready(asked) => asked,
+                Poll::Pending => {
+                    let _subscriber = connected.subscribe("echo").await.expect("subscribes");
+                    asked.await
+                }
+            }
+            .map(drop);
+
+            if refused {
+                assert!(matches!(asked, Err(ZmqError::Endpoint { .. })), "{asked:?}");
+            } else {
+                assert!(matches!(asked, Err(ZmqError::RequestTimeout)), "{asked:?}");
+            }
+            assert_eq!(connected.published("echo").len(), 0);
+        }
+    }
+}
+
 /// The request waits for a responder of its own service that opens within the time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_responder_that_opens_within_the_time_is_reached_on_either_transport() {
