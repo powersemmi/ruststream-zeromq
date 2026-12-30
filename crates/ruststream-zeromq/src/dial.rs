@@ -62,7 +62,7 @@ fn connect(socket: &Socket, address: &str) -> impl Future<Output = Result<(), Er
 }
 
 /// Resolves once the broker has shut down.
-async fn shutdown(mut closing: watch::Receiver<bool>) {
+pub(crate) async fn shutdown(mut closing: watch::Receiver<bool>) {
     // An error means the broker's state is gone altogether, which ends the wait as well.
     let _ = closing.wait_for(|closed| *closed).await;
 }

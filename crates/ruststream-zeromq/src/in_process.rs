@@ -28,9 +28,10 @@ use ruststream::codec::JsonCodec;
 use ruststream::codec::MsgpackCodec;
 use ruststream::testing::{Coordinator, InProcess, TestableBroker};
 use ruststream::{OutgoingMessage, RawMessage};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::common::Lifecycle;
+use crate::dial;
 use crate::endpoint::{Bind, Connect, EndpointRole, Side};
 #[cfg(any(feature = "json", feature = "cbor", feature = "msgpack"))]
 use crate::envelope::Framed;
@@ -600,6 +601,7 @@ pub(crate) async fn request<Env: Envelope>(
     (name, frames): (&str, WireMessage),
     correlation: Option<&str>,
     timeout: Duration,
+    closing: watch::Receiver<bool>,
 ) -> Result<ZmqMessage<Env>, ZmqError> {
     let identity = peer_identity();
     let mut inbox = bus.open_inbox(identity.clone());
@@ -625,9 +627,13 @@ pub(crate) async fn request<Env: Envelope>(
         }
         Err(ZmqError::RequestTimeout)
     };
-    tokio::time::timeout(timeout, exchange)
-        .await
-        .unwrap_or(Err(ZmqError::RequestTimeout))
+    tokio::select! {
+        biased;
+        outcome = tokio::time::timeout(timeout, exchange) => {
+            outcome.unwrap_or(Err(ZmqError::RequestTimeout))
+        }
+        () = dial::shutdown(closing) => Err(ZmqError::NotConnected),
+    }
 }
 
 /// A DEALER of this service connected at `identity` for one request.
@@ -678,6 +684,7 @@ mod tests {
             ("orders", &HeaderMap::new(), Bytes::from_static(b"x")),
         )
         .expect("frames");
+        let (_open, closing) = watch::channel(false);
         let pending = request(
             &Frames,
             &bus,
@@ -685,6 +692,7 @@ mod tests {
             ("orders", frames),
             Some("c-1"),
             Duration::from_mins(1),
+            closing,
         )
         .now_or_never();
         assert!(pending.is_none(), "the request was still waiting");
