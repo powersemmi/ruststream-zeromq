@@ -5,6 +5,7 @@
 
 use std::net::TcpListener;
 use std::pin::pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -28,6 +29,26 @@ const STALL: Duration = Duration::from_secs(2);
 
 /// How long the drained subscription has to hand over its first delivery.
 const RECV_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A loopback address no other call answers. A port the system picks may be picked again before the
+/// test binds it, so the ports come from below the range the system picks from, each one once.
+fn address() -> String {
+    const FIRST: u32 = 20_000;
+    const PORTS: u32 = 12_000;
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+    // Two runs of the suite at one time have process numbers close together, and start this many
+    // ports apart for each number between them.
+    let start = std::process::id().wrapping_mul(128);
+    (0..PORTS)
+        .map(|_| {
+            let taken = TAKEN.fetch_add(1, Ordering::Relaxed);
+            FIRST + start.wrapping_add(taken) % PORTS
+        })
+        .map(|port| format!("127.0.0.1:{port}"))
+        .find(|at| TcpListener::bind(at).is_ok())
+        .map(|at| format!("tcp://{at}"))
+        .expect("a free loopback port")
+}
 
 /// Publishes until a send does not complete within [`STALL`], and returns how many completed.
 /// Reads `subscriber` on a task of its own, answering when the first delivery arrived.
@@ -132,11 +153,7 @@ async fn an_unread_fanout_subscription_holds_its_publisher_back() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_no_filter_matches_waits_behind_an_unread_subscription() {
-    let address = {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
-        let port = listener.local_addr().expect("the port").port();
-        format!("tcp://127.0.0.1:{port}")
-    };
+    let address = address();
     let publishers = ZmqFanout::new(ZmqEndpoint::bind(address.clone()))
         .connect()
         .await
@@ -177,9 +194,8 @@ mod two_addresses {
 
     use std::collections::BTreeSet;
     use std::convert::Infallible;
-    use std::net::TcpListener;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::thread;
 
     use ruststream::runtime::RunningApp;
@@ -337,12 +353,6 @@ mod two_addresses {
     async fn read_alerts(event: &Event, ctx: &mut Context<'_, (), Seen>) -> HandlerOutcome {
         ctx.state().0.send(event.n).expect("the test listens");
         HandlerOutcome::ack()
-    }
-
-    fn address() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
-        let port = listener.local_addr().expect("the port").port();
-        format!("tcp://127.0.0.1:{port}")
     }
 
     /// The publishing service: one handler a stream, or one handler for both. The handler of the
@@ -510,8 +520,8 @@ mod two_addresses {
         alerts: Arrivals,
         /// The last job the handler of the alerts finished.
         last_finished: u64,
-        /// Every job it finished.
-        finished: Finished,
+        /// Every job it had finished before the services stopped.
+        finished: BTreeSet<u64>,
     }
 
     impl Run {
@@ -526,7 +536,7 @@ mod two_addresses {
             let (lost_alerts, lost_jobs): (BTreeSet<u64>, BTreeSet<u64>) = self
                 .missing()
                 .into_iter()
-                .partition(|&n| self.finished.has(n));
+                .partition(|n| self.finished.contains(n));
             let after_leave = &self.alerts.came - &self.before_leave;
             format!(
                 "job finished, alert never came: {}\njob never finished: {}\ncame before the leave: {}\ncame after the leave: {}\n\
@@ -630,7 +640,10 @@ mod two_addresses {
         leave.send(()).expect("the subscriber waits");
         quotes_process.join().expect("it left");
         gather(&mut alerts_seen, &mut alerts, fed, None).await;
+        // Read before the reader of the alerts stops: that releases a publish waiting for it, and
+        // the job that never finished would count as finished.
         let last_finished = progress.borrow().finished;
+        let finished = (1..=fed as u64).filter(|&n| done.has(n)).collect();
 
         desk.shutdown().await.expect("stops");
         service.shutdown().await.expect("stops");
@@ -639,7 +652,7 @@ mod two_addresses {
             before_leave,
             alerts,
             last_finished,
-            finished: done,
+            finished,
         }
     }
 
