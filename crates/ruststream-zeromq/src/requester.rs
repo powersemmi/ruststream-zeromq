@@ -440,8 +440,8 @@ where
             // A response that is here goes first, and a shutdown is never reported as the time.
             biased;
             response = responding => Some(response),
-            () = dial::shutdown(closing) => Some(Err(ZmqError::NotConnected)),
-            // Outside tokio's budget, so answers to other requests cannot hold the time back.
+            // Both outside tokio's budget, so answers to other requests cannot hold them back.
+            () = unconstrained(dial::shutdown(closing)) => Some(Err(ZmqError::NotConnected)),
             () = unconstrained(sleep(limit.left())) => None,
         };
         if let Some(response) = outcome {
