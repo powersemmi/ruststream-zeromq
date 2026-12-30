@@ -36,10 +36,10 @@ fn app() -> impl App {
         ZmqRpc::new(ZmqEndpoint::bind("tcp://0.0.0.0:5557")),
         |b| {
             // The answer goes to the peer that asked, so the `to` name is only the fallback.
-            // A responder addresses no retry copies, so the mount names where they go.
             b.include(subscriber("greeter", Greet).reply().to("reply").build())
                 .out_reply(Publish)
                 .transform(ToRequester)
+                // A mount has to fill the retry slot. `Publish` carries no copy: it answers only.
                 .out_retry(Publish)
                 .to("greeter.retry")
         },

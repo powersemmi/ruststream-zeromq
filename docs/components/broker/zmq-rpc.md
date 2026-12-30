@@ -24,17 +24,15 @@ The [`ZmqRpcRequest`](api:ruststream_zeromq::ZmqRpcRequest) policy pairs a reque
 
 A responder answers each request at its own address, so [`.batch(..)`](../subscriptions/batches.md) on a responder does not compile.
 
-A copy of a request has no address of its own, so a responder subscription addresses no retry copies.
-Every responder mount names where they go, with [`.out_retry(policy).to("..")`](../settlement/out-retry.md), and a mount that names nothing fails startup with an error that names the subscription.
-A plain name reaches no peer on DEALER/ROUTER.
-A service that wants the copies to arrive sends them through a queue on another broker; a service that does not names a destination to say so and lets the requester ask again.
+A responder mount names where [retry copies](../settlement/retries.md) go, with [`.out_retry(..).to("..")`](../settlement/out-retry.md), and a mount that names nothing fails startup with an error that names the subscription.
+`Publish` of `ZmqRpc` carries no copy and no dead letter, so a [responder that retries](../request-reply/responders.md#a-responder-that-retries) sends its copies through a queue of its own.
 
 [Request and reply](../../guides/request-reply.md) builds a scoring responder and a checkout service that asks it.
 
 ## Example
 
 A greeter binds `tcp://0.0.0.0:5557` and answers each request at the peer that asked.
-Its retry copies go to `greeter.retry`, a name that reaches no peer: a requester that gets no answer asks again.
+Its mount fills the retry slot with `Publish`, which carries no copy: a requester that gets no answer asks again.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

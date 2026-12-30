@@ -24,10 +24,10 @@ fn app() -> impl App {
     RustStream::new(AppInfo::new("greeter", "0.1.0")).with_broker(
         ZmqRpc::new(ZmqEndpoint::bind("tcp://0.0.0.0:5557")),
         |b| {
-            // A responder addresses no retry copies, so the mount names where they go.
             b.include(greet)
                 .out_reply(Publish)
                 .transform(ToRequester)
+                // A mount has to fill the retry slot. `Publish` carries no copy: it answers only.
                 .out_retry(Publish)
                 .to("greeter.retry")
         },

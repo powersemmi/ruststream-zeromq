@@ -13,6 +13,7 @@ import TabItem from '@theme/TabItem';
 
 A pipeline has a ventilator that pushes work, workers that pull it, and a sink that collects the results.
 Workers that dial one ventilator compete for its stream: each message reaches one of them, and none reaches two.
+An `Ok` from a publish means that the socket took the message, and a connection that breaks takes with it what it had already taken, as [Peer restarts](../../guides/production.md#peer-restarts) says.
 PUSH hands the messages out in turn across the attached peers, whatever a message holds.
 Order holds per socket pair and nowhere else.
 
