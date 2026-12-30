@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -19,7 +19,7 @@ use ruststream::{
     AckError, Broker, ConnectedBroker, HeaderMap, IncomingMessage, Outgoing, OutgoingMessage,
     Publisher, RequestReply, Serialized, Settle, Subscribe, Subscriber, nonzero, subscriber,
 };
-use ruststream_zeromq::{ZmqEndpoint, ZmqFanout, ZmqQueue, ZmqQueuePublish, ZmqRpc};
+use ruststream_zeromq::{ZmqEndpoint, ZmqError, ZmqFanout, ZmqQueue, ZmqQueuePublish, ZmqRpc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -906,4 +906,41 @@ async fn publish_error<P: Publisher>(publisher: &P) -> String {
         .await
         .expect_err("the transport is not connected")
         .to_string()
+}
+
+/// A request in flight must not outlive the broker: shutting down ends the wait at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_waiting_for_its_reply_ends_when_the_broker_shuts_down() {
+    let broker = ZmqRpc::new(ZmqEndpoint::bind("tcp://127.0.0.1:0"))
+        .connect()
+        .await
+        .expect("responder connects");
+    let mut responder = broker.subscribe("echo").await.expect("the responder");
+    let asking = broker.publisher();
+    let request = tokio::spawn(async move {
+        let started = Instant::now();
+        let outcome = asking
+            .request(
+                OutgoingMessage::new("echo", b"ping".as_slice()),
+                Duration::from_secs(30),
+            )
+            .await;
+        (outcome.map(drop), started.elapsed())
+    });
+    // The responder holds the request, so it is on the wire, and never answers it.
+    let held = {
+        let mut stream = pin!(responder.stream());
+        tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the request arrives")
+    };
+    broker.shutdown().await.expect("shutdown");
+
+    let (outcome, waited) = request.await.expect("the request task joins");
+    eprintln!("sockets: waited {waited:?}, ended with {outcome:?}");
+    drop(held);
+    assert!(
+        matches!(outcome, Err(ZmqError::NotConnected)) && waited < Duration::from_secs(5),
+        "waited {waited:?}, ended with {outcome:?}"
+    );
 }

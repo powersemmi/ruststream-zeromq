@@ -1008,6 +1008,8 @@ impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
     /// run, and an answer that comes after the end of the call reaches no one. A request sent
     /// again can therefore run twice.
     ///
+    /// A shutdown of the broker ends the call at once with [`ZmqError::NotConnected`].
+    ///
     /// The lookup of a peer's name is inside `timeout` too: a name nobody knows yet is looked up
     /// again until the time is out, and nothing is sent. A lookup the system resolver is still
     /// making when the call ends cannot be interrupted: it runs out on one of the client's
@@ -1055,9 +1057,14 @@ impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
                 }
             }
         };
-        tokio::time::timeout(timeout, exchange)
-            .await
-            .unwrap_or(Err(ZmqError::RequestTimeout))
+        tokio::select! {
+            // A reply that is here is given, whatever else has happened by now.
+            biased;
+            outcome = tokio::time::timeout(timeout, exchange) => {
+                outcome.unwrap_or(Err(ZmqError::RequestTimeout))
+            }
+            () = dial::shutdown(shared.lifecycle.closing()) => Err(ZmqError::NotConnected),
+        }
     }
 }
 
@@ -1112,6 +1119,7 @@ async fn request_in_process<Env: Envelope>(
         (name, request),
         correlation.as_deref(),
         timeout,
+        lifecycle.closing(),
     )
     .await
 }
