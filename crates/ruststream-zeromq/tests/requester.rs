@@ -2,6 +2,7 @@
 
 use std::net::TcpListener;
 use std::pin::{Pin, pin};
+use std::task::Poll;
 use std::thread;
 use std::time::Duration;
 
@@ -585,6 +586,40 @@ async fn in_process_a_response_goes_before_the_shutdown_that_arrives_with_it() {
         .expect("ends")
         .expect("the response is here");
     assert_eq!(response.payload(), b"pong");
+}
+
+/// Answers to other requests spend the task's budget on every poll, and the shutdown is still seen
+/// on the first one.
+#[tokio::test]
+async fn in_process_a_shutdown_ends_a_wait_flooded_with_other_answers() {
+    let (connected, _short) = in_process().await;
+    let asking = Request::default()
+        .timeout(GUARD * 6)
+        .pair(&connected)
+        .await
+        .expect("pairs");
+    let mut subscriber = connected.subscribe("echo").await.expect("subscribes");
+    let publisher = connected.publisher();
+    let pending = send(&asking, "echo", b"ask").await.expect("sent");
+    let mut requests = pin!(subscriber.stream());
+    let request = next(&mut requests).await;
+
+    let mut waiting = pin!(pending.wait());
+    assert!(poll!(waiting.as_mut()).is_pending());
+    for _ in 0..10_000 {
+        reply(&publisher, &request, "somebody-else", b"wrong").await;
+    }
+    connected.shutdown().await.expect("shuts down");
+
+    tokio::task::yield_now().await;
+    let outcome = poll!(waiting.as_mut()).map(|outcome| outcome.map(drop));
+    assert!(
+        matches!(
+            &outcome,
+            Poll::Ready(Err(NoResponse::Failed(ZmqError::NotConnected)))
+        ),
+        "{outcome:?}"
+    );
 }
 
 #[subscriber("jobs")]
