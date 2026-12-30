@@ -16,7 +16,7 @@ use crate::error::{ZmqError, box_err};
 
 /// The client's own reconnect interval (libzmq's `ZMQ_RECONNECT_IVL`): how often a caller that
 /// waits for a name asks again, and how soon a subscription first does.
-const RECONNECT: Duration = Duration::from_millis(100);
+pub(crate) const RECONNECT: Duration = Duration::from_millis(100);
 /// The longest a subscription waits between two lookups, so a misspelt name keeps showing in the
 /// log without filling it.
 const LONGEST_RETRY: Duration = Duration::from_secs(10);

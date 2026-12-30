@@ -292,24 +292,24 @@ async fn zmq_rpc_passes_request_reply_suite_in_process() {
 /// A request sent and waited for in two steps keeps the same contract, over sockets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zmq_rpc_passes_requester_suite() {
-    capabilities::requester(
+    Box::pin(capabilities::requester(
         || ZmqRpc::new(ZmqEndpoint::bind(LOOPBACK)),
         |name| Name::new(name.to_owned()),
         |connected| requester(connected),
         |connected| connected.publisher(),
-    )
+    ))
     .await;
 }
 
 /// And in process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zmq_rpc_passes_requester_suite_in_process() {
-    capabilities::requester(
+    Box::pin(capabilities::requester(
         || InProcessBroker::new(ZmqRpc::new(ZmqEndpoint::bind(LOOPBACK))),
         |name| Name::new(name.to_owned()),
         |connected| requester(connected),
         |connected| connected.publisher(),
-    )
+    ))
     .await;
 }
 
