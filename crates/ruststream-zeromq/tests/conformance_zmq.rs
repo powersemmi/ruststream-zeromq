@@ -2,9 +2,9 @@
 //! real sockets on the loopback and in process - no external broker exists to need, which is the
 //! point of this crate.
 //!
-//! The request/reply pattern is held to the request/reply suite alone: its publisher answers a
-//! request, and a request travels through `RequestReply`, so the suites that publish to a
-//! subscription by name have nothing to publish there.
+//! The request/reply pattern is held to the request suites alone: its publisher answers a
+//! request, and a request travels through `Requester` or `RequestReply`, so the suites that
+//! publish to a subscription by name have nothing to publish there.
 
 #![cfg(feature = "testing")]
 // `make_source` / `make_publisher` must stay closures: their bounds are higher-ranked
@@ -14,14 +14,16 @@
 
 use std::time::Duration;
 
-use ruststream::Name;
+use futures::FutureExt;
 use ruststream::conformance::harness::InProcessBroker;
 use ruststream::conformance::in_process::{self, Refusal};
 use ruststream::conformance::lifecycle::{self, Unsent};
 use ruststream::conformance::{capabilities, harness, message_shape, retry, settlement};
+use ruststream::{Name, PublishPolicy};
 use ruststream_zeromq::{
     ConnectedZmqFanout, ConnectedZmqQueue, ConnectedZmqRpc, ZmqEndpoint, ZmqFanout,
-    ZmqFanoutPublish, ZmqQueue, ZmqQueuePublish, ZmqRpc, ZmqRpcPublish,
+    ZmqFanoutPublish, ZmqQueue, ZmqQueuePublish, ZmqRequester, ZmqRpc, ZmqRpcPublish,
+    ZmqRpcRequest,
 };
 
 /// Where a service binds its end of each pattern in these suites: an ephemeral loopback port,
@@ -285,6 +287,39 @@ async fn zmq_rpc_passes_request_reply_suite_in_process() {
         |connected| connected.publisher(),
     )
     .await;
+}
+
+/// A request sent and waited for in two steps keeps the same contract, over sockets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zmq_rpc_passes_requester_suite() {
+    capabilities::requester(
+        || ZmqRpc::new(ZmqEndpoint::bind(LOOPBACK)),
+        |name| Name::new(name.to_owned()),
+        |connected| requester(connected),
+        |connected| connected.publisher(),
+    )
+    .await;
+}
+
+/// And in process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zmq_rpc_passes_requester_suite_in_process() {
+    capabilities::requester(
+        || InProcessBroker::new(ZmqRpc::new(ZmqEndpoint::bind(LOOPBACK))),
+        |name| Name::new(name.to_owned()),
+        |connected| requester(connected),
+        |connected| connected.publisher(),
+    )
+    .await;
+}
+
+/// The policy pairs without waiting, which the suite's plain factory needs.
+fn requester(connected: &ConnectedZmqRpc) -> ZmqRequester {
+    ZmqRpcRequest::default()
+        .pair(connected)
+        .now_or_never()
+        .expect("pairs at once")
+        .expect("pairs")
 }
 
 /// A publisher paired before the shutdown refuses afterwards and hands the unsent message back, on
