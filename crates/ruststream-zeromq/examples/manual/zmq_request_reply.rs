@@ -6,6 +6,9 @@
 //! cargo test --example manual_zmq_request_reply --features testing
 //! ```
 
+// `request()` is deprecated by the core in favour of `Requester`.
+#![allow(deprecated)]
+
 use std::future::{Future, ready};
 use std::process::ExitCode;
 use std::time::Duration;

@@ -16,7 +16,7 @@ authors = ["RustStream contributors"]
 ruststream-zeromq = { path = "crates/ruststream-zeromq" }
 
 # The client runs on tokio, so every build names the core's tokio runner.
-ruststream = { version = "0.8", default-features = false, features = ["tokio"] }
+ruststream = { version = "0.8.1", default-features = false, features = ["tokio"] }
 
 # Floors, not majors: a major-only bound resolves below the APIs used here under minimal-versions.
 # The ZeroMQ client: pure Rust on tokio, with a per-peer queue bounded by its high-water mark.

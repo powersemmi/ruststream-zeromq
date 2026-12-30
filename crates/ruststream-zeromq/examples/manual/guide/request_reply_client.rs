@@ -7,6 +7,9 @@
 //! cargo test --example manual_guide_request_reply_client --features testing
 //! ```
 
+// `request()` is deprecated by the core in favour of `Requester`.
+#![allow(deprecated)]
+
 use std::process::ExitCode;
 
 use ruststream::runtime::cli::run_main;
