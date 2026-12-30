@@ -622,6 +622,31 @@ async fn in_process_a_shutdown_ends_a_wait_flooded_with_other_answers() {
     );
 }
 
+/// The same flood does not hold the time back either.
+#[tokio::test(start_paused = true)]
+async fn in_process_a_wait_flooded_with_other_answers_runs_out_of_time() {
+    let (connected, asking) = in_process().await;
+    let mut subscriber = connected.subscribe("echo").await.expect("subscribes");
+    let publisher = connected.publisher();
+    let pending = send(&asking, "echo", b"ask").await.expect("sent");
+    let mut requests = pin!(subscriber.stream());
+    let request = next(&mut requests).await;
+
+    let mut waiting = pin!(pending.wait());
+    assert!(poll!(waiting.as_mut()).is_pending());
+    for _ in 0..10_000 {
+        reply(&publisher, &request, "somebody-else", b"wrong").await;
+    }
+    tokio::time::advance(Duration::from_secs(5)).await;
+
+    tokio::task::yield_now().await;
+    let outcome = poll!(waiting.as_mut()).map(|outcome| outcome.map(drop));
+    assert!(
+        matches!(&outcome, Poll::Ready(Err(NoResponse::TimedOut))),
+        "{outcome:?}"
+    );
+}
+
 /// The wait looks past a bounded number of other answers before it looks at the broker, so a
 /// responder that never stops sending them cannot hold it.
 #[tokio::test]

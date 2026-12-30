@@ -14,10 +14,11 @@ import TabItem from '@theme/TabItem';
 The broker's shutdown returns at once.
 A message a publish handed to a socket is the socket's to deliver: a socket that is closed or dropped keeps sending what it accepted to a peer that takes it, for as long as the process runs, as a libzmq socket lingers.
 The DEALER of a [request](../request-reply/index.md) closes with its request, and what is not on the wire yet goes with it.
-A shutdown ends a waiting request at once.
+The broker's shutdown ends a waiting request at once.
 A message still queued when the process exits is lost.
 The runtime first stops the subscriptions and lets the handlers in flight finish.
-A handler that waits in a publish is in flight, and the stop waits with it.
+A handler that waits in a publish or for the response to a request is in flight, and the stop waits with it.
+A request holds it until the response comes or its time runs out.
 On the bind side a queue's publish [gives up](../publishing/index.md) five seconds after its last peer has left, and a fan-out's completes when its last subscriber leaves; a connected peer that does not read holds either one.
 On the side that dials it waits until the peer takes the message.
 [`shutdown_timeout`](api:ruststream::runtime::RustStream::shutdown_timeout) bounds the stop in every case.
