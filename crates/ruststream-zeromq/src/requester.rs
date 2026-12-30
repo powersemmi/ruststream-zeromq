@@ -5,6 +5,8 @@ use std::fmt;
 use std::future::{Future, ready};
 use std::time::Duration;
 
+#[cfg(feature = "testing")]
+use omq_tokio::endpoint::{Endpoint as WireEndpoint, Host};
 use omq_tokio::{Message, Socket, SocketType};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
@@ -508,13 +510,12 @@ async fn reach_in_process(
     address: &str,
     limit: Limit,
 ) -> Result<(), ZmqError> {
-    // A DEALER that dials port zero never meets the responder that binds it later, on a port the
-    // system chooses.
-    let reachable = !address.ends_with(":0") || lifecycle.local_listener().is_some();
+    let reachable = lifecycle.local_listener().is_some() || dialable(address)?;
     while !limit.passed() {
         lifecycle.ensure_open()?;
-        if lifecycle.endpoint.side() == Side::Connect
-            || (reachable && lifecycle.local_listener().is_some() && bus.has_subscription())
+        if reachable
+            && (lifecycle.endpoint.side() == Side::Connect
+                || (lifecycle.local_listener().is_some() && bus.has_subscription()))
         {
             return Ok(());
         }
@@ -526,6 +527,28 @@ async fn reach_in_process(
         }
     }
     Err(ZmqError::RequestTimeout)
+}
+
+/// Whether a DEALER that dials the endpoint as it is configured can meet a responder there. It
+/// cannot on port zero: a responder that binds it later is on a port the system chooses.
+///
+/// # Errors
+///
+/// Returns the client's refusal of an address it does not dial.
+#[cfg(feature = "testing")]
+fn dialable(address: &str) -> Result<bool, ZmqError> {
+    match address.parse() {
+        Ok(WireEndpoint::Tcp {
+            host: Host::Wildcard,
+            ..
+        }) => Err(dial::refused(
+            address,
+            omq_tokio::Error::InvalidEndpoint("cannot connect to wildcard host".to_owned()),
+        )),
+        Ok(WireEndpoint::Tcp { port, .. }) => Ok(port != 0),
+        Ok(_) => Ok(true),
+        Err(error) => Err(dial::refused(address, error)),
+    }
 }
 
 /// Hands the request to the connected DEALER. This is the one boundary of "sent": an error here
