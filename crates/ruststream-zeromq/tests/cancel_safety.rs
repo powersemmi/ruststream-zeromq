@@ -5,13 +5,14 @@
 //! dropped publish sends nothing, and the publisher stays usable: the next publish reaches the
 //! peer once the peer reads again, after every message published before the dropped one.
 
+use std::collections::BTreeSet;
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt, poll};
-use omq_tokio::{Context, Message, Options, Socket, SocketType};
+use omq_tokio::{Context, Message, MonitorEvent, MonitorStream, Options, Socket, SocketType};
 use ruststream::{
     Broker, BytesMut, IncomingMessage, OutgoingMessage, Publisher, Subscribe, Subscriber,
 };
@@ -26,12 +27,16 @@ const GUARD: Duration = Duration::from_secs(30);
 const BULK: usize = 1 << 20;
 
 /// How many bulk sends may complete before the peer's back-pressure must have stopped one.
-const FILL_LIMIT: usize = 4096;
+const FILL_LIMIT: u64 = 4096;
+
+/// How long the peer stays silent before a message that has not arrived counts as missing.
+const SILENCE: Duration = Duration::from_secs(5);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_dropped_under_back_pressure_leaves_the_publisher_usable() {
     // The peer is a PULL socket of its own, so the test decides when it reads.
     let peer = Context::current().socket(SocketType::Pull, Options::default());
+    let mut events = peer.monitor();
     let address = peer
         .bind("tcp://127.0.0.1:0")
         .await
@@ -60,10 +65,12 @@ async fn a_publish_dropped_under_back_pressure_leaves_the_publisher_usable() {
     assert_eq!(first.part_slice(2), Some(&b"first"[..]));
 
     // The peer stops reading. Publish until a send cannot complete, then drop it mid-send.
-    let bulk = vec![0_u8; BULK];
+    // Each bulk message carries its number, so a failure names the one that did not arrive.
+    let mut bulk = vec![0_u8; BULK];
     let mut stalled = false;
     let mut attempted = 0;
     for _ in 0..FILL_LIMIT {
+        bulk[..8].copy_from_slice(&u64::to_be_bytes(attempted));
         attempted += 1;
         let publish = publisher.publish(
             OutgoingMessage::produced("jobs", BytesMut::from(bulk.as_slice())),
@@ -83,7 +90,9 @@ async fn a_publish_dropped_under_back_pressure_leaves_the_publisher_usable() {
     let (tx, mut received) = mpsc::unbounded_channel();
     let reader = tokio::spawn(async move {
         while let Ok(message) = peer.recv().await {
-            if tx.send(message.part_bytes(2)).is_err() {
+            // `None` stands for the message published after the dropped one.
+            let arrived = (message.part_slice(2) != Some(b"last")).then(|| number(&message));
+            if tx.send(arrived).is_err() {
                 break;
             }
         }
@@ -99,26 +108,86 @@ async fn a_publish_dropped_under_back_pressure_leaves_the_publisher_usable() {
     .expect("the publish after a dropped one does not hang")
     .expect("the publish after a dropped one leaves");
 
-    // Every bulk message published before the dropped one arrives, and then the last one.
-    let bulk_before_last = tokio::time::timeout(GUARD, async {
-        let mut bulk = 0;
-        while let Some(payload) = received.recv().await {
-            if payload.as_deref() == Some(&b"last"[..]) {
-                return Some(bulk);
+    // Every bulk message published before the dropped one arrives, and then the last one. The
+    // peer is read until all of them are here; silence ends the wait when one is not.
+    let answered = attempted - 1;
+    let mut missing: BTreeSet<u64> = (0..answered).collect();
+    let mut arrivals = Vec::new();
+    let mut last_arrived = false;
+    while !(missing.is_empty() && last_arrived) {
+        let Ok(Some(arrived)) = tokio::time::timeout(SILENCE, received.recv()).await else {
+            break;
+        };
+        match arrived {
+            Some(number) => {
+                missing.remove(&number);
             }
-            bulk += 1;
+            None => last_arrived = true,
         }
-        None
-    })
-    .await
-    .expect("the peer drains what was sent");
-    assert_eq!(
-        bulk_before_last,
-        Some(attempted - 1),
+        arrivals.push(arrived);
+    }
+    let (late, twice) = disorder(&arrivals);
+    // The dropped publish carries the number after the last one answered.
+    let dropped_arrived = arrivals.contains(&Some(answered));
+    let last_at = arrivals.iter().position(Option::is_none);
+    assert!(
+        missing.is_empty()
+            && last_arrived
+            && late.is_empty()
+            && twice.is_empty()
+            && !dropped_arrived,
         "the dropped publish sent nothing, and the message published after it reaches the peer \
-         after every bulk message before it",
+         after every bulk message before it: {answered} publishes answered Ok, missing \
+         {missing:?}, arrived out of order {late:?}, came twice {twice:?} (None is the last one), \
+         the dropped publish, number {answered}, {}, the last one at {last_at:?}; {}",
+        if dropped_arrived {
+            "arrived"
+        } else {
+            "did not arrive"
+        },
+        connections(&mut events),
     );
     reader.abort();
+}
+
+/// The messages that arrived after one published later, and the ones that arrived more than once.
+/// `None` is the last message, published after every number.
+fn disorder(arrivals: &[Option<u64>]) -> (Vec<u64>, Vec<Option<u64>>) {
+    let (mut seen, mut highest) = (BTreeSet::new(), 0);
+    let (mut late, mut twice) = (Vec::new(), Vec::new());
+    for &arrived in arrivals {
+        let place = arrived.unwrap_or(u64::MAX);
+        if !seen.insert(place) {
+            twice.push(arrived);
+        } else if place < highest {
+            late.push(place);
+        }
+        highest = highest.max(place);
+    }
+    (late, twice)
+}
+
+/// What the peer saw of its connections, for a failure to tell a broken one from a lost message.
+fn connections(events: &mut MonitorStream) -> String {
+    let mut accepted = 0;
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            MonitorEvent::Accepted { connection_id, .. } => {
+                accepted += 1;
+                seen.push(format!("connection {connection_id} accepted"));
+            }
+            MonitorEvent::HandshakeFailed { reason, .. } => {
+                seen.push(format!("handshake failed: {reason}"));
+            }
+            MonitorEvent::Disconnected { peer, reason, .. } => seen.push(format!(
+                "connection {} disconnected: {reason:?}",
+                peer.connection_id
+            )),
+            _ => {}
+        }
+    }
+    format!("the peer saw {accepted} connections: {}", seen.join(", "))
 }
 
 /// Once a subscription of the service has closed, a publish also asks its socket who listens, for
