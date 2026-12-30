@@ -6,6 +6,9 @@
 //! cargo test --example guide_request_reply_client --features testing
 //! ```
 
+// `request()` is deprecated by the core in favour of `Requester`.
+#![allow(deprecated)]
+
 // --8<-- [start:requester]
 use std::time::Duration;
 

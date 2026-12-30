@@ -98,6 +98,8 @@ pub mod prelude {
     pub use crate::endpoint::ZmqEndpoint;
 
     // Only this form implements it; keep it out of the queue and fan-out preludes.
+    // Deprecated by the core and kept for the services that already call `request()`.
+    #[allow(deprecated)]
     pub use ruststream::RequestReply;
 
     // `Publish` is the mount-site vocabulary, and it is why this glob belongs in a routes file
@@ -119,10 +121,13 @@ use futures::lock::Mutex;
 use omq_tokio::{Message, Socket, SocketType};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
+// Deprecated by the core and kept for the services that already call `request()`.
+#[allow(deprecated)]
+use ruststream::RequestReply;
 use ruststream::{
-    Broker, BytesMut, ConnectedBroker, DefaultPublish, DescribeServer, IncomingMessage,
-    NamedCopies, OutgoingMessage, PairError, PublishMessageError, PublishOutcome, PublishPolicy,
-    Publisher, RequestReply, ServerSpec, Str, Subscribe, Subscriber, Take,
+    Broker, BytesMut, ConnectedBroker, DefaultPublish, DescribeServer, FromFramework,
+    IncomingMessage, NamedCopies, OutgoingMessage, PairError, PublishMessageError, PublishOutcome,
+    PublishPolicy, Publisher, ServerSpec, Str, Subscribe, Subscriber, Take,
 };
 use tokio::sync::OnceCell;
 
@@ -920,10 +925,11 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
     ///
     /// Cancel-safe. The ROUTER takes an answer whole or not at all, so a publish dropped while
     /// it waits for room sends nothing, and the requester waits out its timeout.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
         _options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, ZmqError, Take> {
         let shared = match self.shared() {
             Ok(shared) => shared,
@@ -991,6 +997,8 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
     }
 }
 
+// The deprecated capability stays for the services that already call `request()`.
+#[allow(deprecated)]
 impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
     type Reply = ZmqMessage<Env>;
 

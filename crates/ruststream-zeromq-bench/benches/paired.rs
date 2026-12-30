@@ -387,6 +387,8 @@ async fn wait_for_room(sent: usize, run: &Run) {
 /// Publishes the run's bodies through this crate's publisher.
 ///
 /// The adapter and framework loops share it, so what separates them is the consumer side alone.
+// Kept on the call below the builder, so the two loops' numbers stay comparable with earlier runs.
+#[allow(deprecated)]
 async fn feed<P>(publisher: &P, messages: usize, run: &Run)
 where
     P: Publisher,

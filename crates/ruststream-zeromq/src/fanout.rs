@@ -70,8 +70,8 @@ use omq_tokio::SocketType;
 use ruststream::asyncapi::Bindings;
 use ruststream::{
     AddressedCopies, Broker, BytesMut, ConnectedBroker, DefaultPublish, DescribeServer,
-    NamedCopies, OutgoingMessage, PairError, PublishMessageError, PublishOutcome, PublishPolicy,
-    Publisher, ServerSpec, Subscribe, Take,
+    FromFramework, NamedCopies, OutgoingMessage, PairError, PublishMessageError, PublishOutcome,
+    PublishPolicy, Publisher, ServerSpec, Subscribe, Take,
 };
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
@@ -586,10 +586,11 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
     // The slot guard intentionally spans the lazy attach and the send, so a subscription that
     // takes the endpoint back waits for the send in flight.
     #[allow(clippy::significant_drop_tightening)]
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
         _options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, ZmqError, Take> {
         let Some(lifecycle) = self.cell.get() else {
             return Err(PublishMessageError::with_message(

@@ -46,6 +46,8 @@
 //! }
 //! ```
 
+// The deprecated capability stays for the services that already call `request()`.
+#[allow(deprecated)]
 pub use ruststream::RequestReply;
 pub use ruststream::prelude::*;
 
@@ -101,6 +103,7 @@ mod tests {
 
         // The request side rides the same policy, so `RequestReply` is a bound like any other.
         #[expect(dead_code, reason = "the bounds are the assertion; nothing calls them")]
+        #[allow(deprecated)]
         fn request_bound<T: RequestReply>() {}
 
         #[test]

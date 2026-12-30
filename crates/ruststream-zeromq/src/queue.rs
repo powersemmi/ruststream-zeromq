@@ -80,9 +80,9 @@ use omq_tokio::{Message, SocketType};
 use ruststream::asyncapi::Bindings;
 use ruststream::{
     AddressedCopies, BatchStream, BatchSubscriber, Broker, BufferedSubscriber, BytesMut,
-    ConnectedBroker, DefaultPublish, DescribeServer, NamedCopies, OutgoingMessage, PairError,
-    PublishMessageError, PublishOutcome, PublishPolicy, Publisher, ServerSpec, Subscribe,
-    Subscriber, Take,
+    ConnectedBroker, DefaultPublish, DescribeServer, FromFramework, NamedCopies, OutgoingMessage,
+    PairError, PublishMessageError, PublishOutcome, PublishPolicy, Publisher, ServerSpec,
+    Subscribe, Subscriber, Take,
 };
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
@@ -799,10 +799,11 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
     ///
     /// Cancel-safe. The socket takes a message whole or not at all, so a publish dropped while the
     /// peer applies back-pressure sends nothing and leaves the publisher as it was.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
         _options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, ZmqError, Take> {
         let Some(lifecycle) = self.cell.get() else {
             return Err(PublishMessageError::with_message(
@@ -1050,6 +1051,8 @@ mod tests {
     /// refusal hands it on to the caller whole: the destination, the payload and the headers it
     /// was published with.
     #[tokio::test(start_paused = true)]
+    // The message a refusal hands back is read where the broker returns it, below the builder.
+    #[allow(deprecated)]
     async fn a_publish_no_peer_took_comes_back_whole() {
         let connected = ZmqQueue::new(ZmqEndpoint::bind("tcp://127.0.0.1:0"))
             .connect()

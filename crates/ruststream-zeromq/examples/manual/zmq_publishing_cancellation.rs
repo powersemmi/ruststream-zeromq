@@ -5,6 +5,9 @@
 //! cargo test --example manual_zmq_publishing_cancellation --features testing
 //! ```
 
+// `request()` is deprecated by the core in favour of `Requester`.
+#![allow(deprecated)]
+
 use std::process::ExitCode;
 use std::time::Duration;
 
