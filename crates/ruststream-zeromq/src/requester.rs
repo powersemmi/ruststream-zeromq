@@ -13,7 +13,8 @@ use ruststream::{
     PendingResponse, PublishOutcome, PublishPolicy, Publisher, Requester, Take,
 };
 use tokio::sync::watch;
-use tokio::time::{Instant, Timeout, timeout};
+use tokio::task::unconstrained;
+use tokio::time::{Instant, Timeout, sleep, timeout};
 
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
@@ -397,9 +398,12 @@ where
             }
         };
         let outcome = tokio::select! {
+            // A response that is here goes first, and a shutdown is never reported as the time.
             biased;
+            response = responding => Some(response),
             () = dial::shutdown(closing) => Some(Err(ZmqError::NotConnected)),
-            response = limit.run(responding) => response.ok(),
+            // Outside tokio's budget, so answers to other requests cannot hold the time back.
+            () = unconstrained(sleep(limit.left())) => None,
         };
         if let Some(response) = outcome {
             response.map_err(NoResponse::Failed)

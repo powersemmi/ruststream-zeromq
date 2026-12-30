@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::{Stream, StreamExt, future::join_all};
+use futures::{Stream, StreamExt, future::join_all, poll};
 use omq_tokio::{Context as Zmq, Message, Options, SocketType};
 use ruststream::codec::JsonCodec;
 use ruststream::runtime::{PublishExt, RequestError};
@@ -518,6 +518,34 @@ async fn in_process_a_response_that_is_here_is_given_after_the_time_and_the_shut
     assert_eq!(response.payload(), b"pong");
 }
 
+/// A wait that begins after both: the shutdown is what it reports, and no time is said to run out.
+#[tokio::test(start_paused = true)]
+async fn in_process_a_wait_begun_after_the_shutdown_and_the_time_fails() {
+    let (connected, asking) = in_process().await;
+    let mut subscriber = connected.subscribe("echo").await.expect("subscribes");
+    let log = Warnings::default();
+    let capture = tracing::subscriber::set_default(log.clone());
+    let pending = send(&asking, "echo", b"ask").await.expect("sent");
+    let mut requests = pin!(subscriber.stream());
+    let held = next(&mut requests).await;
+
+    connected.shutdown().await.expect("shuts down");
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let outcome = pending.wait().await.map(drop);
+    drop(capture);
+
+    assert!(
+        matches!(&outcome, Err(NoResponse::Failed(ZmqError::NotConnected))),
+        "{outcome:?}"
+    );
+    let lines = log.lines();
+    assert!(
+        !lines.iter().any(|line| line.contains("in time")),
+        "{lines:?}"
+    );
+    drop(held);
+}
+
 #[tokio::test]
 async fn in_process_a_shutdown_fails_a_waiting_request() {
     let (connected, asking) = in_process().await;
@@ -535,6 +563,28 @@ async fn in_process_a_shutdown_fails_a_waiting_request() {
         "{outcome:?}"
     );
     drop(held);
+}
+
+/// The wait has parked when both arrive, so one poll finds the response and the shutdown together.
+#[tokio::test]
+async fn in_process_a_response_goes_before_the_shutdown_that_arrives_with_it() {
+    let (connected, asking) = in_process().await;
+    let mut subscriber = connected.subscribe("echo").await.expect("subscribes");
+    let publisher = connected.publisher();
+    let pending = send(&asking, "echo", b"ask").await.expect("sent");
+    let mut requests = pin!(subscriber.stream());
+    let request = next(&mut requests).await;
+
+    let mut waiting = pin!(pending.wait());
+    assert!(poll!(waiting.as_mut()).is_pending());
+    reply(&publisher, &request, correlation(&request), b"pong").await;
+    connected.shutdown().await.expect("shuts down");
+
+    let response = timeout(GUARD, waiting)
+        .await
+        .expect("ends")
+        .expect("the response is here");
+    assert_eq!(response.payload(), b"pong");
 }
 
 #[subscriber("jobs")]
