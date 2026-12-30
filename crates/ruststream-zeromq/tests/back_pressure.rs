@@ -178,6 +178,8 @@ mod two_addresses {
     use std::collections::BTreeSet;
     use std::convert::Infallible;
     use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     use ruststream::runtime::RunningApp;
@@ -230,10 +232,33 @@ mod two_addresses {
         at_quote: Option<u64>,
     }
 
+    /// Which jobs of the alerts were finished, a flag per number.
+    #[derive(Clone)]
+    struct Finished(Arc<[AtomicBool]>);
+
+    impl Finished {
+        fn new() -> Self {
+            Self((0..=JOBS_OF_BOTH).map(|_| AtomicBool::new(false)).collect())
+        }
+
+        fn flag(&self, n: u64) -> &AtomicBool {
+            &self.0[usize::try_from(n).expect("a job number fits usize")]
+        }
+
+        fn mark(&self, n: u64) {
+            self.flag(n).store(true, Ordering::Relaxed);
+        }
+
+        fn has(&self, n: u64) -> bool {
+            self.flag(n).load(Ordering::Relaxed)
+        }
+    }
+
     #[derive(Clone)]
     struct Market {
         published: UnboundedSender<u64>,
         progress: watch::Sender<Progress>,
+        finished: Finished,
     }
 
     #[derive(OutSlot)]
@@ -268,6 +293,7 @@ mod two_addresses {
     ) -> HandlerOutcome {
         match alerts.message(&event(job.n)).to("alert").publish().await {
             Ok(()) => {
+                ctx.state().finished.mark(job.n);
                 ctx.state().progress.send_modify(|p| p.finished = job.n);
                 HandlerOutcome::ack()
             }
@@ -296,6 +322,7 @@ mod two_addresses {
         {
             return HandlerOutcome::retry();
         }
+        ctx.state().finished.mark(job.n);
         progress.send_modify(|p| p.finished = job.n);
         HandlerOutcome::ack()
     }
@@ -480,7 +507,9 @@ mod two_addresses {
         /// Every alert that arrived.
         alerts: Arrivals,
         /// The last job the handler of the alerts finished.
-        finished: u64,
+        last_finished: u64,
+        /// Every job it finished.
+        finished: Finished,
     }
 
     impl Run {
@@ -492,15 +521,20 @@ mod two_addresses {
 
         /// What tells a lost alert (its job was finished) from a lost job.
         fn account(&self) -> String {
+            let (lost_alerts, lost_jobs): (BTreeSet<u64>, BTreeSet<u64>) = self
+                .missing()
+                .into_iter()
+                .partition(|&n| self.finished.has(n));
             let after_leave = &self.alerts.came - &self.before_leave;
             format!(
-                "never came: {}\ncame before the leave: {}\ncame after the leave: {}\n\
+                "job finished, alert never came: {}\njob never finished: {}\ncame before the leave: {}\ncame after the leave: {}\n\
                  came twice: {}\nthe last job the handler finished: {} of {} fed",
-                ranges(&self.missing()),
+                ranges(&lost_alerts),
+                ranges(&lost_jobs),
                 ranges(&self.before_leave),
                 ranges(&after_leave),
                 ranges(&self.alerts.twice),
-                self.finished,
+                self.last_finished,
                 self.fed
             )
         }
@@ -516,9 +550,11 @@ mod two_addresses {
         };
         let (published_tx, mut published) = mpsc::unbounded_channel();
         let (progress_tx, progress) = watch::channel(Progress::default());
+        let done = Finished::new();
         let market = Market {
             published: published_tx,
             progress: progress_tx,
+            finished: done.clone(),
         };
         let service = publishing(&at, one_handler, market).await;
         let (leave, quotes_process) = stuck_subscriber(at.quotes.clone());
@@ -592,7 +628,7 @@ mod two_addresses {
         leave.send(()).expect("the subscriber waits");
         quotes_process.join().expect("it left");
         gather(&mut alerts_seen, &mut alerts, fed, None).await;
-        let finished = progress.borrow().finished;
+        let last_finished = progress.borrow().finished;
 
         desk.shutdown().await.expect("stops");
         service.shutdown().await.expect("stops");
@@ -600,7 +636,8 @@ mod two_addresses {
             fed,
             before_leave,
             alerts,
-            finished,
+            last_finished,
+            finished: done,
         }
     }
 
