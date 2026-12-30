@@ -645,7 +645,8 @@ mod two_addresses {
     async fn a_stuck_subscriber_of_one_address_does_not_stop_another() {
         let run = run(false).await;
         assert_eq!(run.fed, JOBS);
-        assert!(run.missing().is_empty(), "{}", run.account());
+        // The leave frees nothing this stream may wait for: all of it has to arrive before.
+        assert_eq!(run.before_leave.len(), JOBS, "{}", run.account());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
