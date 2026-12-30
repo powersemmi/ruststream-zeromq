@@ -49,6 +49,7 @@ const NO_RESPONSE: &str = "no response to the request came in time";
 /// ```
 /// use std::time::Duration;
 ///
+/// use ruststream::runtime::RequestError;
 /// use ruststream_zeromq::rpc::prelude::*;
 /// use serde::{Deserialize, Serialize};
 ///
@@ -77,7 +78,9 @@ const NO_RESPONSE: &str = "no response to the request came in time";
 ///     match model.message(&Ask { id: job.id }).to("score").request().response().await {
 ///         Ok(score) if score.value > 0 => HandlerOutcome::ack(),
 ///         Ok(_) => HandlerOutcome::drop(),
-///         Err(_) => HandlerOutcome::retry(),
+///         // The response is not a score, and another request brings the same one.
+///         Err(RequestError::Decode(_)) => HandlerOutcome::drop(),
+///         Err(_) => HandlerOutcome::retry_after(Duration::from_secs(1)),
 ///     }
 /// }
 ///
@@ -90,6 +93,42 @@ const NO_RESPONSE: &str = "no response to the request came in time";
 ///                 .out(Model, Request::default().timeout(Duration::from_secs(2)))
 ///                 .out_retry(Publish)
 ///                 .to("jobs.retry")
+///         },
+///     )
+/// }
+/// ```
+///
+/// A service that does not start until the model it depends on answers a request:
+///
+/// ```
+/// use std::io;
+/// use std::time::Duration;
+///
+/// use ruststream_zeromq::rpc::prelude::*;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Serialize, Outgoing)]
+/// #[outgoing(name = "health", response = Healthy)]
+/// struct Health {}
+///
+/// #[derive(Deserialize)]
+/// struct Healthy {}
+///
+/// #[ruststream::app]
+/// fn app() -> impl App {
+///     RustStream::new(AppInfo::new("scorer", "0.1.0")).with_broker(
+///         ZmqRpc::new(ZmqEndpoint::connect("tcp://model:5557")),
+///         |b| {
+///             let health = Request::default().timeout(Duration::from_secs(5));
+///             b.after_startup(health, async move |model| -> io::Result<()> {
+///                 model
+///                     .message(&Health {})
+///                     .request()
+///                     .response()
+///                     .await
+///                     .map_err(io::Error::other)?;
+///                 Ok(())
+///             })
 ///         },
 ///     )
 /// }

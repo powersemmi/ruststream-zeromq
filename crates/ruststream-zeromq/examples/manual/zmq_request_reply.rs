@@ -6,16 +6,12 @@
 //! cargo test --example manual_zmq_request_reply --features testing
 //! ```
 
-// `request()` is deprecated by the core in favour of `Requester`.
-#![allow(deprecated)]
-
 use std::future::{Future, ready};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::RequestError;
 use ruststream::runtime::cli::run_main;
-use ruststream::runtime::{Outgoing, PublishContext};
 use ruststream::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +39,8 @@ struct Greeting {
     who: String,
 }
 
-// `#[outgoing(name = "greeter")]` by hand: the type names the responder it is sent to.
+// `#[outgoing(name = "greeter", response = Answer)]` by hand: the type names the responder it is
+// sent to, and the type that answers it.
 impl OutgoingDestination for Greeting {
     type Form = FixedName;
     const DESTINATION: &'static str = "greeter";
@@ -51,6 +48,10 @@ impl OutgoingDestination for Greeting {
 
 impl MessageHeaders for Greeting {
     type Contract = NoHeaders;
+}
+
+impl MessageResponse for Greeting {
+    type Response = Answer;
 }
 
 #[derive(Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -73,7 +74,7 @@ struct Ask;
 
 impl<Entry> Handle<Name, (), Outs<(Entry,)>> for Ask
 where
-    Entry: OutEntry<DefaultSlot, Wire: RequestReply>,
+    Entry: OutEntry<DefaultSlot, Wire: Requester>,
 {
     async fn handle(
         &self,
@@ -81,20 +82,30 @@ where
         outs: &Outs<(Entry,)>,
         _ctx: &mut Context<'_>,
     ) -> Result<(), HandlerOutcome> {
-        let greeting = serde_json::to_vec(&Greeting {
+        let greeting = Greeting {
             who: name.who.clone(),
-        })
-        .map_err(|_| HandlerOutcome::drop())?;
-        let request = OutgoingMessage::new("greeter", greeting.as_slice());
-        let answer = outs
+        };
+        match outs
             .get(DefaultSlot)
-            .request(request, Duration::from_secs(5))
+            .message(&greeting)
+            .request()
+            .response()
             .await
-            .map_err(|_| HandlerOutcome::retry_after(Duration::from_secs(1)))?;
-        let answer = serde_json::from_slice::<Answer>(answer.payload())
-            .map_err(|_| HandlerOutcome::drop())?;
-        tracing::info!(answer = %answer.text, "greeted");
-        Ok(())
+        {
+            Ok(answer) => {
+                tracing::info!(answer = %answer.text, "greeted");
+                Ok(())
+            }
+            // The response is not an answer, and another request brings the same one.
+            Err(error @ RequestError::Decode(_)) => {
+                tracing::error!(subscription = "names", %error, "the greeter's answer dropped");
+                Err(HandlerOutcome::drop())
+            }
+            Err(error) => {
+                tracing::warn!(subscription = "names", %error, "no answer, asking again later");
+                Err(HandlerOutcome::retry_after(Duration::from_secs(1)))
+            }
+        }
     }
 }
 // --8<-- [end:request]
@@ -115,48 +126,19 @@ impl Handle<Greeting, Answer> for Greet {
         }))
     }
 }
-
-/// Answers at the `reply-to` address the ROUTER stamped on the request, under the request's
-/// `correlation-id`.
-#[derive(Clone)]
-struct ReplyToRequester;
-
-// The transform reads the delivery being answered, so it names `ForReply`, and it names the
-// destination per delivery, so it declares `Names`. Both headers are taken with `get_shared`,
-// which hands them over as the buffer the request arrived in.
-impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-    type Destination = Names;
-
-    fn apply(
-        &self,
-        out: &mut Outgoing<'_>,
-        _options: &mut Option<Options>,
-        cx: &PublishContext<'_, C>,
-    ) {
-        if let Some(reply_to) = cx.headers().get_shared("reply-to")
-            && let Ok(reply_to) = Str::try_from(reply_to)
-        {
-            out.set_name(reply_to);
-        }
-        if let Some(correlation) = cx.headers().get_shared("correlation-id") {
-            out.headers_mut()
-                .insert(Str::from_static("correlation-id"), correlation);
-        }
-    }
-}
 // --8<-- [end:responder]
 
 // --8<-- [start:app]
 fn app() -> impl App {
     let rpc = ZmqRpc::new(ZmqEndpoint::bind("tcp://0.0.0.0:5557")).bindable();
-    let to_greeter = rpc.bind(ZmqRpcPublish);
+    let to_greeter = rpc.bind(ZmqRpcRequest::default().timeout(Duration::from_secs(5)));
     RustStream::new(AppInfo::new("greeter", "0.1.0"))
         .with_broker(rpc, |b| {
             // The answer goes to the peer that asked, so the `to` name is only the fallback.
             // A responder addresses no retry copies, so the mount names where they go.
             b.include(subscriber("greeter", Greet).reply().to("reply").build())
                 .out_reply(ZmqRpcPublish)
-                .transform(ReplyToRequester)
+                .transform(ToRequester)
                 .out_retry(ZmqRpcPublish)
                 .to("greeter.retry")
         })

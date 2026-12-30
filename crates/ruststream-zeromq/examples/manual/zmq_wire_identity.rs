@@ -9,7 +9,6 @@ use std::future::{Future, ready};
 use std::process::ExitCode;
 
 use ruststream::runtime::cli::run_main;
-use ruststream::runtime::{Outgoing, PublishContext};
 use ruststream::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +68,7 @@ fn service(endpoint: ZmqEndpoint) -> impl App {
         // request's `correlation-id` back.
         b.include(subscriber("greeter", Greet).reply().to("reply").build())
             .out_reply(Publish)
-            .transform(ReplyToRequester)
+            .transform(ToRequester)
             .out_retry(Publish)
             .to("greeter.retry")
     })
@@ -83,32 +82,6 @@ fn app() -> impl App {
 // What `#[ruststream::app]` writes: the command line on a multi-threaded Tokio runtime.
 fn main() -> ExitCode {
     run_main(app)
-}
-
-/// Answers at the `reply-to` address the ROUTER stamped on the request, under the request's
-/// `correlation-id`.
-#[derive(Clone)]
-struct ReplyToRequester;
-
-impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-    type Destination = Names;
-
-    fn apply(
-        &self,
-        out: &mut Outgoing<'_>,
-        _options: &mut Option<Options>,
-        cx: &PublishContext<'_, C>,
-    ) {
-        if let Some(reply_to) = cx.headers().get_shared("reply-to")
-            && let Ok(reply_to) = Str::try_from(reply_to)
-        {
-            out.set_name(reply_to);
-        }
-        if let Some(correlation) = cx.headers().get_shared("correlation-id") {
-            out.headers_mut()
-                .insert(Str::from_static("correlation-id"), correlation);
-        }
-    }
 }
 
 #[cfg(test)]

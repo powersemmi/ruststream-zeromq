@@ -18,7 +18,7 @@ The responder reads the identity off and gives the request a `reply-to` header t
 The answer goes back through the ROUTER as `[identity, "reply", headers, payload]`.
 The ROUTER takes the identity frame off to route it, so the DEALER reads three frames: the literal `reply`, the header lines with the request's `correlation-id`, and the payload.
 The requester matches the answer to its request by that id, because frame 0 is the same on every answer.
-The `correlation-id` reaches the answer through the responder's [transform](../request-reply/responders.md).
+The `correlation-id` reaches the answer through the responder's [`ToRequester`](../request-reply/responders.md) transform.
 
 [Peers in other languages](../../guides/interop.md) asks a responder from a Python DEALER.
 

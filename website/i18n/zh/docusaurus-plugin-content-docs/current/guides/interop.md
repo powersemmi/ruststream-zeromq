@@ -34,7 +34,7 @@ import TabItem from '@theme/TabItem';
 服务绑定三个端点。
 端口 5555 上的 `jobs` 是一个 [`ZmqQueue`](../components/broker/zmq-queue.md)，接收 PUSH 发送的任务。
 每个处理完的任务都以 `jobs.done` 的名称，在端口 5556 的 [`ZmqFanout`](../components/broker/zmq-fanout.md) 上通告。
-端口 5557 上的 `score` 在 [`ZmqRpc`](../components/broker/zmq-rpc.md) 上应答请求；`ReplyToRequester` 就是[请求与回复](request-reply.md)中的那个转换。
+端口 5557 上的 `score` 在 [`ZmqRpc`](../components/broker/zmq-rpc.md) 上应答请求；每个答案由 `ToRequester` 发回，与[请求与回复](request-reply.md)中一样。
 
 ## 三个帧 {/* #the-three-frames */}
 
@@ -117,6 +117,9 @@ ROUTER 在它们前面加上 DEALER 的身份，并给请求加上 `reply-to` �
 ```text
 b'reply' b'correlation-id: 42' {'customer': 3, 'approved': True}
 ```
+
+`ToRequester` 适用于依据 `correlation-id` 消息头匹配答案的对端。
+依据其他信息匹配答案的对端，需要自己编写发布转换。
 
 ## 编解码器 {/* #codecs */}
 

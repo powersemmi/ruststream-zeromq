@@ -13,14 +13,15 @@ import TabItem from '@theme/TabItem';
 
 A responder is a subscription on a ROUTER socket.
 The ROUTER stamps each request with a `reply-to` header that addresses the peer that sent it.
-A publish transform sets the answer's destination to that address, so the reply type declares no destination of its own, and the name in `reply("..")` is the fallback the [AsyncAPI document](../asyncapi/index.md) reports.
-The [responders](../request-reply/responders.md) page shows the transform.
+The [`ToRequester`](api:ruststream::runtime::ToRequester) transform sets the answer's destination to that address, so the reply type declares no destination of its own, and the name in `reply("..")` is the fallback the [AsyncAPI document](../asyncapi/index.md) reports.
+The [responders](../request-reply/responders.md) page shows the mount.
 An answer whose requester has gone is refused with [`ZmqError::Send`](./errors.md), naming the reply address.
 
 `ZmqRpc` carries no side in its type: [`ZmqRpc::new`](api:ruststream_zeromq::rpc::ZmqRpc::new) takes an endpoint that binds or one that dials.
 One policy, [`ZmqRpcPublish`](api:ruststream_zeromq::rpc::ZmqRpcPublish), serves both directions.
-It routes answers through the responder's ROUTER, and it sends [requests](../request-reply/index.md) over a DEALER socket of its own through the `RequestReply` capability.
-[`rpc::prelude`](api:ruststream_zeromq::rpc::prelude) offers it as `Publish`, together with `RequestReply`.
+It routes answers through the responder's ROUTER.
+The [`ZmqRpcRequest`](api:ruststream_zeromq::ZmqRpcRequest) policy pairs a requester that sends [requests](../request-reply/index.md), each over a DEALER socket of its own.
+[`rpc::prelude`](api:ruststream_zeromq::rpc::prelude) offers the two policies as `Publish` and `Request`.
 
 A responder answers each request at its own address, so [`.batch(..)`](../subscriptions/batches.md) on a responder does not compile.
 

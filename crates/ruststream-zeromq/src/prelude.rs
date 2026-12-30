@@ -1,8 +1,9 @@
 //! The imports a routes file that mounts more than one `ZeroMQ` form writes, in one glob.
 //!
-//! The framework's prelude, the shared [`ZmqEndpoint`], the [`RequestReply`] capability, the
-//! three broker types with their publish policies, and the three form modules (for the connected
-//! forms and live publishers, which a service rarely names).
+//! The framework's prelude, the shared [`ZmqEndpoint`], the three broker types with their publish
+//! policies, the request policy [`ZmqRpcRequest`], the deprecated [`RequestReply`] capability, and
+//! the three form modules (for the connected forms and live publishers, which a service rarely
+//! names).
 //!
 //! Policies keep their prefixed names here, because all three forms call theirs `Publish` and one
 //! glob cannot carry three. A routes file on a single form imports that form's prelude instead -

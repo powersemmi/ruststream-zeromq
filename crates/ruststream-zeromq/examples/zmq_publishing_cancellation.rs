@@ -5,12 +5,9 @@
 //! cargo test --example zmq_publishing_cancellation --features testing
 //! ```
 
-// `request()` is deprecated by the core in favour of `Requester`.
-#![allow(deprecated)]
-
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::RequestError;
 use serde::{Deserialize, Serialize};
 
 use ruststream_zeromq::prelude::*;
@@ -24,7 +21,9 @@ struct Order {
     id: u64,
 }
 
-#[derive(Debug, Serialize)]
+/// The request for a price, and the `Quote` that answers it.
+#[derive(Debug, Serialize, Outgoing)]
+#[outgoing(name = "quotes", response = Quote)]
 struct Ask {
     id: u64,
 }
@@ -36,23 +35,27 @@ struct Quote {
 
 // --8<-- [start:handler]
 #[subscriber("orders")]
-async fn price(order: &Order, Out(pricing): Out<impl RequestReply>) -> HandlerOutcome {
-    let Ok(ask) = serde_json::to_vec(&Ask { id: order.id }) else {
-        return HandlerOutcome::drop();
-    };
-    let request = OutgoingMessage::new("quotes", ask.as_slice());
-    // The timeout is how the handler gives up: dropping a pending request instead would close
-    // its DEALER and lose an answer already on its way.
-    match pricing.request(request, QUOTE_TIMEOUT).await {
-        Ok(answer) => {
-            let Ok(quote) = serde_json::from_slice::<Quote>(answer.payload()) else {
-                return HandlerOutcome::drop();
-            };
+async fn price(order: &Order, Out(pricing): Out<impl Requester>) -> HandlerOutcome {
+    let ask = Ask { id: order.id };
+    // The timeout is how the handler gives up: the request ends by itself and says how.
+    let priced = pricing
+        .message(&ask)
+        .timeout(QUOTE_TIMEOUT)
+        .request()
+        .response()
+        .await;
+    match priced {
+        Ok(quote) => {
             tracing::info!(order.id, quote.price, "priced");
             HandlerOutcome::ack()
         }
-        Err(err) => {
-            tracing::warn!(subscription = "orders", order.id, error = %err, "no quote");
+        // The response is not a quote, and another request brings the same one.
+        Err(error @ RequestError::Decode(_)) => {
+            tracing::error!(subscription = "orders", order.id, %error, "the quote dropped");
+            HandlerOutcome::drop()
+        }
+        Err(error) => {
+            tracing::warn!(subscription = "orders", order.id, %error, "no quote");
             HandlerOutcome::retry_after(Duration::from_secs(30))
         }
     }
@@ -62,7 +65,7 @@ async fn price(order: &Order, Out(pricing): Out<impl RequestReply>) -> HandlerOu
 #[ruststream::app]
 fn app() -> impl App {
     let pricing = ZmqRpc::new(ZmqEndpoint::connect("tcp://pricing:5557")).bindable();
-    let quotes = pricing.bind(ZmqRpcPublish);
+    let quotes = pricing.bind(ZmqRpcRequest::default());
     RustStream::new(AppInfo::new("orders", "0.1.0"))
         .with_broker(
             ZmqQueue::new(ZmqEndpoint::bind("tcp://0.0.0.0:5555")),

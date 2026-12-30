@@ -14,12 +14,12 @@ Each pattern's prelude offers its policy as `Publish`; [`ruststream_zeromq::prel
 A routes file on one pattern imports that pattern's prelude: [`queue::prelude`](api:ruststream_zeromq::queue::prelude), [`fanout::prelude`](api:ruststream_zeromq::fanout::prelude) or [`rpc::prelude`](api:ruststream_zeromq::rpc::prelude).
 Each carries the core's prelude, so `#[subscriber]`, `RustStream`, `HandlerOutcome` and `Out` come with it.
 Each adds [`ZmqEndpoint`](./endpoint/index.md), the pattern's broker and its publish policy under the name every broker crate uses, `Publish`.
-`rpc::prelude` also brings `RequestReply`, the capability only [`ZmqRpc`](./zmq-rpc.md) implements.
+`rpc::prelude` also brings `Request`, the policy of [requests](../request-reply/index.md), which only [`ZmqRpc`](./zmq-rpc.md) sends.
 So moving a service to another pattern changes the import line, and the mount site stays as it is.
 
 A file that mounts more than one pattern imports `ruststream_zeromq::prelude`.
 One glob cannot carry three policies under one name, so this prelude names them `ZmqQueuePublish`, `ZmqFanoutPublish` and `ZmqRpcPublish`.
-It also carries the three brokers, `RequestReply` and the modules `queue`, `fanout` and `rpc`.
+It also carries the three brokers, `ZmqRpcRequest` and the modules `queue`, `fanout` and `rpc`.
 
 A handler body bounds its injected publisher with a core capability, such as `Out<impl Publisher, Slot>`, and imports `ruststream::prelude::*` alone.
 A ZeroMQ send takes the frames alone, so a handler body stays on the core's prelude, whichever pattern it runs on.
