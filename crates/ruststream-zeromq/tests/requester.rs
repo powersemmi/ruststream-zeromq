@@ -819,6 +819,36 @@ async fn the_ready_transform_answers_a_requester() {
     }
 }
 
+/// An envelope of the policy's own writes the request and reads the response, whatever its broker
+/// reads, and the policy keeps its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_asks_through_an_envelope_of_its_own() {
+    let wait = Duration::from_secs(5);
+    let framed = Framed::<JsonCodec>::default();
+    let address = free_address();
+    let running = responding(&address, framed, framed)
+        .start()
+        .await
+        .expect("starts");
+    let broker = ZmqRpc::new(ZmqEndpoint::connect(address))
+        .envelope(NoOp)
+        .connect()
+        .await
+        .expect("connects");
+    let requester = Request::default()
+        .timeout(wait)
+        .envelope(framed)
+        .pair(&broker)
+        .await
+        .expect("pairs");
+
+    let pending = send(&requester, "echo", br#"{"n":1}"#).await.expect("sent");
+    assert!(pending.time_left() <= wait, "{:?}", pending.time_left());
+    let response = pending.wait().await.expect("answered");
+    assert_eq!(response.payload(), br#"{"n":2}"#);
+    running.shutdown().await.expect("stops");
+}
+
 /// A request that carries a correlation id, answered through an envelope that carries none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bare_answer_to_a_framed_request() {
