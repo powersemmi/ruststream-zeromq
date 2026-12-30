@@ -293,6 +293,10 @@ name = "zmq_request_reply"
 required-features = ["testing"]
 
 [[example]]
+name = "zmq_responder_retry"
+required-features = ["testing"]
+
+[[example]]
 name = "zmq_wire"
 required-features = ["testing"]
 
@@ -330,6 +334,11 @@ required-features = ["testing"]
 [[example]]
 name = "manual_zmq_request_reply"
 path = "examples/manual/zmq_request_reply.rs"
+required-features = ["testing"]
+
+[[example]]
+name = "manual_zmq_responder_retry"
+path = "examples/manual/zmq_responder_retry.rs"
 required-features = ["testing"]
 
 [[example]]
