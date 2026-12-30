@@ -12,7 +12,7 @@ This site holds the guides, one page per component and the architecture of the c
 - [Getting started](https://powersemmi.github.io/ruststream-zeromq/latest/guides/getting-started/): installation, a first worker on a PULL socket fed by a Python peer, and its test without a socket
 - [Pipelines with PUSH/PULL](https://powersemmi.github.io/ruststream-zeromq/latest/guides/pipelines/): a ventilator, workers and a sink: who binds, workers that compete, results to the sink, and batches
 - [Broadcast with PUB/SUB](https://powersemmi.github.io/ruststream-zeromq/latest/guides/broadcast/): events on a fan-out the worker binds, watchers that subscribe by prefix, late joiners and slow watchers
-- [Request and reply](https://powersemmi.github.io/ruststream-zeromq/latest/guides/request-reply/): a responder on DEALER/ROUTER as an ordinary reply handler, and a request from a handler with a timeout
+- [Request and reply](https://powersemmi.github.io/ruststream-zeromq/latest/guides/request-reply/): a responder on DEALER/ROUTER as an ordinary reply handler, and a typed request from a handler with a timeout
 - [Retries and dead letters](https://powersemmi.github.io/ruststream-zeromq/latest/guides/retries/): a retry later, the attempt cap and the parked deliveries, on a transport that delivers at most once
 - [Peers in other languages](https://powersemmi.github.io/ruststream-zeromq/latest/guides/interop/): the three frames, a PUSH, a SUB and a DEALER peer in Python, codecs and versions
 - [Testing a ZeroMQ service](https://powersemmi.github.io/ruststream-zeromq/latest/guides/testing/): `TestApp` on the production app in process, delays on a paused clock, and the same test over loopback sockets
@@ -44,8 +44,8 @@ This site holds the guides, one page per component and the architecture of the c
 - [Publishing](https://powersemmi.github.io/ruststream-zeromq/latest/components/publishing/): each pattern's `Publish`, the three frames, and the five-second wait for a peer
 - [Replies](https://powersemmi.github.io/ruststream-zeromq/latest/components/publishing/replies/): a queue worker's replies through a queue on an endpoint of its own
 - [Cancellation](https://powersemmi.github.io/ruststream-zeromq/latest/components/publishing/cancellation/): a cancel-safe queue publish, and a timeout for a fan-out publish, a reply or a request
-- [Request-reply](https://powersemmi.github.io/ruststream-zeromq/latest/components/request-reply/): `request` over a DEALER of its own, matched by `correlation-id` within a timeout
-- [Responders](https://powersemmi.github.io/ruststream-zeromq/latest/components/request-reply/responders/): an answer at the `reply-to` address, set by a transform that names the destination
+- [Request-reply](https://powersemmi.github.io/ruststream-zeromq/latest/components/request-reply/): typed requests through `Requester`, one DEALER each, matched by `correlation-id` within a timeout
+- [Responders](https://powersemmi.github.io/ruststream-zeromq/latest/components/request-reply/responders/): an answer at the `reply-to` address, set by `ToRequester`
 - [Wire format](https://powersemmi.github.io/ruststream-zeromq/latest/components/wire/): name, headers and payload, the three frames a peer in any language sends
 - [Headers](https://powersemmi.github.io/ruststream-zeromq/latest/components/wire/headers/): the `name: value` lines of the header frame, and the headers refused on publish
 - [Envelopes](https://powersemmi.github.io/ruststream-zeromq/latest/components/wire/envelopes/): the frame layout a broker or a publish policy names with `.envelope(..)`: `Frames` (default), `Framed<Codec>`, `NoOp`, or a layout of your own

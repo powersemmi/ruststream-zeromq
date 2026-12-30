@@ -48,7 +48,7 @@ without an error, after waiting its turn.
 A send on the connect side before the peer is up is queued to the peer, up to the high-water
 mark, and delivered when the peer appears. A socket that is dropped still delivers what it
 accepted, as a libzmq socket does. The DEALER of a request is the exception: it closes with its
-call and withdraws a request no peer has taken.
+request and drops what is not on the wire yet.
 
 What bounds how far a subscription of this crate reads ahead is
 [`read_ahead`](../../components/subscriptions/read-ahead.md), and

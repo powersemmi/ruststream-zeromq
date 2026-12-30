@@ -102,9 +102,10 @@ item's own documentation keeps the detail.
 
 ## Request-reply
 
-- [Request-reply][c-request-reply]: [`RequestReply`](ruststream::RequestReply) on
-  [`ZmqRpcPublisher`], a DEALER per request matched by `correlation-id`.
-- [Responders][c-responders]: an answer at the `reply-to` address each request carries.
+- [Request-reply][c-request-reply]: typed requests through [`Requester`](ruststream::Requester),
+  paired by [`ZmqRpcRequest`], a DEALER per request matched by `correlation-id`.
+- [Responders][c-responders]: [`ToRequester`](ruststream::runtime::ToRequester) answers at the
+  `reply-to` address each request carries.
 
 ## Wire format
 

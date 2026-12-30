@@ -56,29 +56,8 @@ pub use crate::requester::ZmqRpcRequest as Request;
 ///     }
 /// }
 ///
-/// // Answers at the `reply-to` address each request carries, under its `correlation-id`; the
-/// // `ZmqRpcPublisher` documentation shows it in full.
-/// # use ruststream::runtime::{Outgoing, PublishContext};
-/// # #[derive(Clone)]
-/// # struct ReplyToRequester;
-/// # impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-/// #     type Destination = Names;
-/// #     fn apply(
-/// #         &self,
-/// #         out: &mut Outgoing<'_>,
-/// #         _options: &mut Option<Options>,
-/// #         cx: &PublishContext<'_, C>,
-/// #     ) {
-/// #         if let Some(reply_to) = cx.headers().get_shared("reply-to")
-/// #             && let Ok(reply_to) = Str::try_from(reply_to)
-/// #         {
-/// #             out.set_name(reply_to);
-/// #         }
-/// #         if let Some(correlation) = cx.headers().get_shared("correlation-id") {
-/// #             out.headers_mut().insert(Str::from_static("correlation-id"), correlation);
-/// #         }
-/// #     }
-/// # }
+/// // `ToRequester` answers at the `reply-to` address each request carries, under its
+/// // `correlation-id`.
 ///
 /// #[ruststream::app]
 /// fn app() -> impl App {
@@ -87,7 +66,7 @@ pub use crate::requester::ZmqRpcRequest as Request;
 ///         |b| {
 ///             b.include(greet)
 ///                 .out_reply(Publish)
-///                 .transform(ReplyToRequester)
+///                 .transform(ToRequester)
 ///                 .out_retry(Publish)
 ///                 .to("greeter.retry")
 ///         },
@@ -206,15 +185,14 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 /// A queue worker that asks a model service for a score before it finishes each job:
 ///
 /// ```
-/// use std::error::Error;
 /// use std::time::Duration;
 ///
-/// use ruststream::OutgoingMessage;
-/// use ruststream::codec::{Codec, JsonCodec};
+/// use ruststream::runtime::RequestError;
 /// use ruststream_zeromq::prelude::*;
 /// use serde::{Deserialize, Serialize};
 ///
-/// #[derive(Deserialize, Serialize)]
+/// #[derive(Deserialize, Serialize, Outgoing)]
+/// #[outgoing(name = "score", response = Score)]
 /// struct Job {
 ///     id: u64,
 /// }
@@ -225,26 +203,33 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 /// }
 ///
 /// #[subscriber("jobs")]
-/// async fn rate(
-///     job: &Job,
-///     Out(model): Out<impl RequestReply>,
-/// ) -> Result<(), Box<dyn Error + Send + Sync>> {
-///     let request = JsonCodec.encode(job)?;
-///     let reply = model
-///         .request(OutgoingMessage::new("score", request.as_ref()), Duration::from_secs(5))
-///         .await?;
-///     let score: Score = JsonCodec.decode(reply.payload())?;
-///     tracing::info!(job.id, score = score.value, "scored");
-///     Ok(())
+/// async fn rate(job: &Job, Out(model): Out<impl Requester>) -> HandlerOutcome {
+///     match model.message(job).request().response().await {
+///         Ok(score) => {
+///             tracing::info!(job.id, score = score.value, "scored");
+///             HandlerOutcome::ack()
+///         }
+///         // The response is not a score, and another request brings the same one.
+///         Err(error @ RequestError::Decode(_)) => {
+///             tracing::error!(job.id, %error, "the score dropped");
+///             HandlerOutcome::drop()
+///         }
+///         Err(error) => {
+///             tracing::warn!(job.id, %error, "no score, asking again later");
+///             HandlerOutcome::retry_after(Duration::from_secs(5))
+///         }
+///     }
 /// }
 ///
 /// #[ruststream::app]
 /// fn app() -> impl App {
 ///     let model = ZmqRpc::new(ZmqEndpoint::connect("tcp://model:5557")).bindable();
-///     let ask = model.bind(ZmqRpcPublish);
+///     let ask = model.bind(ZmqRpcRequest::default());
 ///     RustStream::new(AppInfo::new("scorer", "0.1.0"))
 ///         .with_broker(ZmqQueue::new(ZmqEndpoint::bind("tcp://0.0.0.0:5555")), |b| {
-///             b.include(rate).out(DefaultSlot, ask)
+///             b.include(rate)
+///                 .max_attempts(nonzero!(3u32))
+///                 .out(DefaultSlot, ask)
 ///         })
 ///         .register_broker(model)
 /// }
@@ -326,29 +311,8 @@ impl ZmqRpc {
     ///     }
     /// }
     ///
-    /// // Answers at the request's `reply-to` address; the `ZmqRpcPublisher` documentation shows it
-    /// // in full.
-    /// # use ruststream::runtime::{Outgoing, PublishContext};
-    /// # #[derive(Clone)]
-    /// # struct ReplyToRequester;
-    /// # impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-    /// #     type Destination = Names;
-    /// #     fn apply(
-    /// #         &self,
-    /// #         out: &mut Outgoing<'_>,
-    /// #         _options: &mut Option<Options>,
-    /// #         cx: &PublishContext<'_, C>,
-    /// #     ) {
-    /// #         if let Some(reply_to) = cx.headers().get_shared("reply-to")
-    /// #             && let Ok(reply_to) = Str::try_from(reply_to)
-    /// #         {
-    /// #             out.set_name(reply_to);
-    /// #         }
-    /// #         if let Some(correlation) = cx.headers().get_shared("correlation-id") {
-    /// #             out.headers_mut().insert(Str::from_static("correlation-id"), correlation);
-    /// #         }
-    /// #     }
-    /// # }
+    /// // `ToRequester` answers at the `reply-to` address each request carries, under its
+    /// // `correlation-id`.
     ///
     /// #[ruststream::app]
     /// fn app() -> impl App {
@@ -357,7 +321,7 @@ impl ZmqRpc {
     ///         |b| {
     ///             b.include(score)
     ///                 .out_reply(Publish)
-    ///                 .transform(ReplyToRequester)
+    ///                 .transform(ToRequester)
     ///                 .out_retry(Publish)
     ///                 .to("score.retry")
     ///         },
@@ -405,26 +369,7 @@ impl<Env: Envelope> ZmqRpc<Env> {
     ///     }
     /// }
     ///
-    /// // Answers at the `reply-to` address the ROUTER gives each request; the `ZmqRpcPublisher`
-    /// // documentation shows it in full.
-    /// # use ruststream::runtime::{Outgoing, PublishContext};
-    /// # #[derive(Clone)]
-    /// # struct ReplyToRequester;
-    /// # impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-    /// #     type Destination = Names;
-    /// #     fn apply(
-    /// #         &self,
-    /// #         out: &mut Outgoing<'_>,
-    /// #         _options: &mut Option<Options>,
-    /// #         cx: &PublishContext<'_, C>,
-    /// #     ) {
-    /// #         if let Some(reply_to) = cx.headers().get_shared("reply-to")
-    /// #             && let Ok(reply_to) = Str::try_from(reply_to)
-    /// #         {
-    /// #             out.set_name(reply_to);
-    /// #         }
-    /// #     }
-    /// # }
+    /// // `ToRequester` answers at the `reply-to` address the ROUTER gives each request.
     ///
     /// #[ruststream::app]
     /// fn app() -> impl App {
@@ -432,7 +377,7 @@ impl<Env: Envelope> ZmqRpc<Env> {
     ///     RustStream::new(AppInfo::new("greeter", "0.1.0")).with_broker(greeter, |b| {
     ///         b.include(greet)
     ///             .out_reply(Publish)
-    ///             .transform(ReplyToRequester)
+    ///             .transform(ToRequester)
     ///     })
     /// }
     /// ```
@@ -478,29 +423,8 @@ impl<Env: Envelope> ZmqRpc<Env> {
     ///     }
     /// }
     ///
-    /// // Answers at the request's `reply-to` address; the `ZmqRpcPublisher` documentation shows it
-    /// // in full.
-    /// # use ruststream::runtime::{Outgoing, PublishContext};
-    /// # #[derive(Clone)]
-    /// # struct ReplyToRequester;
-    /// # impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-    /// #     type Destination = Names;
-    /// #     fn apply(
-    /// #         &self,
-    /// #         out: &mut Outgoing<'_>,
-    /// #         _options: &mut Option<Options>,
-    /// #         cx: &PublishContext<'_, C>,
-    /// #     ) {
-    /// #         if let Some(reply_to) = cx.headers().get_shared("reply-to")
-    /// #             && let Ok(reply_to) = Str::try_from(reply_to)
-    /// #         {
-    /// #             out.set_name(reply_to);
-    /// #         }
-    /// #         if let Some(correlation) = cx.headers().get_shared("correlation-id") {
-    /// #             out.headers_mut().insert(Str::from_static("correlation-id"), correlation);
-    /// #         }
-    /// #     }
-    /// # }
+    /// // `ToRequester` answers at the `reply-to` address each request carries, under its
+    /// // `correlation-id`.
     ///
     /// #[ruststream::app]
     /// fn app() -> impl App {
@@ -509,7 +433,7 @@ impl<Env: Envelope> ZmqRpc<Env> {
     ///     RustStream::new(AppInfo::new("customers", "0.1.0")).with_broker(requests, |b| {
     ///         b.include(lookup)
     ///             .out_reply(Publish)
-    ///             .transform(ReplyToRequester)
+    ///             .transform(ToRequester)
     ///             .out_retry(Publish)
     ///             .to("customers.retry")
     ///     })
@@ -768,23 +692,24 @@ pub(crate) fn read_request<Env: Envelope>(
     )
 }
 
-/// Publishes replies back through the responder's ROUTER, and issues requests via
-/// [`RequestReply`].
+/// Publishes replies back through the responder's ROUTER.
 ///
-/// A reply goes to the peer whose request it answers. The ROUTER stamps a `reply-to` header on
-/// each request, and a publish transform that declares `Destination = Names` sets the answer's
-/// destination to that address. The answer type therefore declares no destination of its own,
-/// and the name in the `reply("..")` clause is the fallback: what the generated document reports,
-/// and where a delivery the transform left alone is answered. The address travels from the
-/// request's own buffer: [`HeaderMap::get_shared`](ruststream::HeaderMap::get_shared) hands the
-/// header over as a counted handle and [`Str`] checks it is text, so answering costs a reference
-/// count rather than a copy. An answer whose requester has gone is refused with
-/// [`ZmqError::Send`], naming the reply address: the ROUTER holds no peer under that identity.
+/// A reply goes to the peer whose request it answers. The ROUTER stamps a `reply-to` header on each
+/// request, and the [`ToRequester`](ruststream::runtime::ToRequester) transform sets the answer's
+/// destination to that address, under the request's `correlation-id`. The answer type therefore
+/// declares no destination of its own, and the name in the `reply("..")` clause is the fallback:
+/// what the generated document reports, and where a delivery the transform left alone is answered.
+/// The address travels from the request's own buffer:
+/// [`HeaderMap::get_shared`](ruststream::HeaderMap::get_shared) hands the header over as a counted
+/// handle and [`Str`] checks it is text, so answering costs a reference count rather than a copy.
+/// An answer whose requester has gone is refused with [`ZmqError::Send`], naming the reply address:
+/// the ROUTER holds no peer under that identity.
 ///
-/// A request goes out over a DEALER socket of its own and returns the answer matched by the
-/// `correlation-id` header. A correlation id set on the request is kept, so an upper layer can
-/// match on its own identifier, and no answer within the timeout returns
-/// [`ZmqError::RequestTimeout`].
+/// A service sends requests through [`ZmqRpcRequest`](crate::ZmqRpcRequest). This publisher also
+/// carries the deprecated [`RequestReply`]: a request goes out over a DEALER socket of its own and
+/// returns the answer matched by the `correlation-id` header. A correlation id set on the request
+/// is kept, so an upper layer can match on its own identifier, and no answer within the timeout
+/// returns [`ZmqError::RequestTimeout`].
 ///
 /// # Examples
 ///
@@ -793,46 +718,20 @@ pub(crate) fn read_request<Env: Envelope>(
 ///
 /// ```
 /// use std::io;
-/// use std::time::Duration;
 ///
-/// use ruststream::codec::{Codec, JsonCodec};
-/// use ruststream::runtime::{ForReply, Names, Outgoing, PublishContext, PublishTransform};
-/// use ruststream::{IncomingMessage, OutgoingMessage, Str};
 /// use ruststream_zeromq::rpc::prelude::*;
 /// use serde::{Deserialize, Serialize};
 ///
-/// #[derive(Deserialize, Serialize)]
+/// #[derive(Deserialize, Serialize, Outgoing)]
+/// #[outgoing(name = "greeter", response = Answer)]
 /// struct Greeting {
 ///     who: String,
 /// }
 ///
 /// // No destination of its own: the ROUTER addresses each answer per request.
-/// #[derive(Deserialize, Serialize, ruststream::Outgoing)]
+/// #[derive(Deserialize, Serialize, Outgoing)]
 /// struct Answer {
 ///     text: String,
-/// }
-///
-/// #[derive(Clone)]
-/// struct ReplyToRequester;
-///
-/// impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-///     type Destination = Names;
-///
-///     fn apply(
-///         &self,
-///         out: &mut Outgoing<'_>,
-///         _options: &mut Option<Options>,
-///         cx: &PublishContext<'_, C>,
-///     ) {
-///         if let Some(reply_to) = cx.headers().get_shared("reply-to")
-///             && let Ok(reply_to) = Str::try_from(reply_to)
-///         {
-///             out.set_name(reply_to);
-///         }
-///         if let Some(correlation) = cx.headers().get_shared("correlation-id") {
-///             out.headers_mut().insert(Str::from_static("correlation-id"), correlation);
-///         }
-///     }
 /// }
 ///
 /// // The literal destination is the fallback the transform replaces per delivery.
@@ -849,21 +748,14 @@ pub(crate) fn read_request<Env: Envelope>(
 ///     RustStream::new(AppInfo::new("greeter", "0.1.0")).with_broker(
 ///         ZmqRpc::new(ZmqEndpoint::bind("tcp://127.0.0.1:0")),
 ///         |b| {
-///             b.after_startup(Publish, async move |publisher| -> io::Result<()> {
-///                 let request = JsonCodec
-///                     .encode(&Greeting {
+///             b.after_startup(Request::default(), async move |greeter| -> io::Result<()> {
+///                 let answer = greeter
+///                     .message(&Greeting {
 ///                         who: "world".to_owned(),
 ///                     })
-///                     .map_err(io::Error::other)?;
-///                 let answer = publisher
-///                     .request(
-///                         OutgoingMessage::new("greeter", request.as_ref()),
-///                         Duration::from_secs(5),
-///                     )
+///                     .request()
+///                     .response()
 ///                     .await
-///                     .map_err(io::Error::other)?;
-///                 let answer: Answer = JsonCodec
-///                     .decode(answer.payload())
 ///                     .map_err(io::Error::other)?;
 ///                 tracing::info!(text = %answer.text, "reply");
 ///                 Ok(())
@@ -871,7 +763,7 @@ pub(crate) fn read_request<Env: Envelope>(
 ///             // A responder addresses no retry copies, so the mount says where they go.
 ///             .include(greet)
 ///             .out_reply(Publish)
-///             .transform(ReplyToRequester)
+///             .transform(ToRequester)
 ///             .out_retry(Publish)
 ///             .to("greeter.retry")
 ///         },
@@ -1099,30 +991,39 @@ fn rand_suffix() -> [u8; 8] {
 ///
 /// # Examples
 ///
-/// A service that does not start until the model it depends on answers a request:
+/// A greeter whose answers go through this policy to the peer that asked:
 ///
 /// ```
-/// use std::io;
-/// use std::time::Duration;
-///
-/// use ruststream::OutgoingMessage;
 /// use ruststream_zeromq::prelude::*;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Deserialize)]
+/// struct Greeting {
+///     who: String,
+/// }
+///
+/// #[derive(Serialize, Outgoing)]
+/// struct Answer {
+///     text: String,
+/// }
+///
+/// #[subscriber("greeter", reply("reply"))]
+/// async fn greet(request: &Greeting) -> Answer {
+///     Answer {
+///         text: format!("hello {}", request.who),
+///     }
+/// }
 ///
 /// #[ruststream::app]
 /// fn app() -> impl App {
-///     RustStream::new(AppInfo::new("scorer", "0.1.0")).with_broker(
-///         ZmqRpc::new(ZmqEndpoint::connect("tcp://model:5557")),
+///     RustStream::new(AppInfo::new("greeter", "0.1.0")).with_broker(
+///         ZmqRpc::new(ZmqEndpoint::bind("tcp://0.0.0.0:5557")),
 ///         |b| {
-///             b.after_startup(ZmqRpcPublish, async move |model| -> io::Result<()> {
-///                 model
-///                     .request(
-///                         OutgoingMessage::new("health", b"ping".as_slice()),
-///                         Duration::from_secs(5),
-///                     )
-///                     .await
-///                     .map_err(io::Error::other)?;
-///                 Ok(())
-///             })
+///             b.include(greet)
+///                 .out_reply(ZmqRpcPublish)
+///                 .transform(ToRequester)
+///                 .out_retry(ZmqRpcPublish)
+///                 .to("greeter.retry")
 ///         },
 ///     )
 /// }
@@ -1160,26 +1061,8 @@ impl ZmqRpcPublish {
     ///     }
     /// }
     ///
-    /// // Answers at the `reply-to` address the ROUTER gives each request; the `ZmqRpcPublisher`
-    /// // documentation shows it in full.
-    /// # use ruststream::runtime::{Outgoing, PublishContext};
-    /// # #[derive(Clone)]
-    /// # struct ReplyToRequester;
-    /// # impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-    /// #     type Destination = Names;
-    /// #     fn apply(
-    /// #         &self,
-    /// #         out: &mut Outgoing<'_>,
-    /// #         _options: &mut Option<Options>,
-    /// #         cx: &PublishContext<'_, C>,
-    /// #     ) {
-    /// #         if let Some(reply_to) = cx.headers().get_shared("reply-to")
-    /// #             && let Ok(reply_to) = Str::try_from(reply_to)
-    /// #         {
-    /// #             out.set_name(reply_to);
-    /// #         }
-    /// #     }
-    /// # }
+    /// // `ToRequester` answers at the `reply-to` address each request carries. A bare answer has no
+    /// // place for a `correlation-id`, so a request that carries one gets no answer.
     ///
     /// #[ruststream::app]
     /// fn app() -> impl App {
@@ -1188,7 +1071,7 @@ impl ZmqRpcPublish {
     ///         |b| {
     ///             b.include(greet)
     ///                 .out_reply(Publish.envelope(NoOp))
-    ///                 .transform(ReplyToRequester)
+    ///                 .transform(ToRequester)
     ///         },
     ///     )
     /// }

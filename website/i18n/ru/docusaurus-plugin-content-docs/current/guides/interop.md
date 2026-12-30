@@ -34,7 +34,7 @@ import TabItem from '@theme/TabItem';
 Сервис привязывается к трём конечным точкам.
 `jobs` на порту 5555 - это [`ZmqQueue`](../components/broker/zmq-queue.md), которая принимает задания от PUSH.
 О каждом выполненном задании сервис оповещает как `jobs.done` через [`ZmqFanout`](../components/broker/zmq-fanout.md) на порту 5556.
-`score` на порту 5557 отвечает на запросы через [`ZmqRpc`](../components/broker/zmq-rpc.md). `ReplyToRequester` - преобразование из руководства [Запрос и ответ](request-reply.md).
+`score` на порту 5557 отвечает на запросы через [`ZmqRpc`](../components/broker/zmq-rpc.md). Каждый ответ возвращает `ToRequester`, как в руководстве [Запрос и ответ](request-reply.md).
 
 ## Три кадра
 
@@ -117,6 +117,9 @@ ROUTER ставит перед ними идентичность DEALER, а в �
 ```text
 b'reply' b'correlation-id: 42' {'customer': 3, 'approved': True}
 ```
+
+`ToRequester` подходит узлу, который узнаёт свой ответ по заголовку `correlation-id`.
+Если узел сопоставляет ответы по другому признаку, нужно своё преобразование публикации.
 
 ## Кодеки
 

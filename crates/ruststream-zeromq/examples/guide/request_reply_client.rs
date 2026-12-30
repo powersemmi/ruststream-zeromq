@@ -6,13 +6,10 @@
 //! cargo test --example guide_request_reply_client --features testing
 //! ```
 
-// `request()` is deprecated by the core in favour of `Requester`.
-#![allow(deprecated)]
-
 // --8<-- [start:requester]
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::RequestError;
 use ruststream_zeromq::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +25,9 @@ struct Order {
     amount_cents: u64,
 }
 
-#[derive(Serialize)]
+/// What the scoring service is asked, and the `Score` that answers it.
+#[derive(Serialize, Outgoing)]
+#[outgoing(name = "score", response = Score)]
 struct ScoreRequest {
     customer: u64,
     amount_cents: u64,
@@ -40,34 +39,35 @@ struct Score {
 }
 
 #[subscriber("orders")]
-async fn check(order: &Order, Out(scoring): Out<impl RequestReply>) -> HandlerOutcome {
-    let Ok(request) = serde_json::to_vec(&ScoreRequest {
+async fn check(order: &Order, Out(scoring): Out<impl Requester>) -> HandlerOutcome {
+    let request = ScoreRequest {
         customer: order.customer,
         amount_cents: order.amount_cents,
-    }) else {
-        return HandlerOutcome::drop();
     };
-    let request = OutgoingMessage::new("score", request.as_slice());
-    let answer = match scoring.request(request, ASK_TIMEOUT).await {
-        Ok(answer) => answer,
-        Err(err) => {
-            tracing::warn!(order.id, %err, "no score, asking again later");
-            // The scoring service may have this request already, and then it runs twice.
-            return HandlerOutcome::retry_after(ASK_AGAIN);
+    match scoring.message(&request).request().response().await {
+        Ok(score) => {
+            tracing::info!(order.id, score.approved, "order checked");
+            HandlerOutcome::ack()
         }
-    };
-    let Ok(score) = serde_json::from_slice::<Score>(answer.payload()) else {
-        return HandlerOutcome::drop();
-    };
-    tracing::info!(order.id, score.approved, "order checked");
-    HandlerOutcome::ack()
+        // The response is not a score, and another request brings the same one.
+        Err(error @ RequestError::Decode(_)) => {
+            tracing::error!(order.id, %error, "the score dropped");
+            HandlerOutcome::drop()
+        }
+        Err(error) => {
+            tracing::warn!(order.id, %error, "no score, asking again later");
+            // Unless the error is `NotSent`, the scoring service may have this request already,
+            // and then it runs twice.
+            HandlerOutcome::retry_after(ASK_AGAIN)
+        }
+    }
 }
 
 #[ruststream::app]
 fn app() -> impl App {
     // The scoring service binds; every requester dials it.
     let scoring = ZmqRpc::new(ZmqEndpoint::connect("tcp://scoring:5557")).bindable();
-    let ask = scoring.bind(ZmqRpcPublish);
+    let ask = scoring.bind(ZmqRpcRequest::default().timeout(ASK_TIMEOUT));
     RustStream::new(AppInfo::new("checkout", "0.1.0"))
         .with_broker(
             ZmqQueue::new(ZmqEndpoint::bind("tcp://0.0.0.0:5555")),

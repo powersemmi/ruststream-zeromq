@@ -75,8 +75,8 @@ buffer.
 The responder's ROUTER reads a request with the requester's identity in front of the three
 frames. The crate turns that identity into the `reply-to` header, `zmq-reply:` followed by the
 identity in hexadecimal, and the handler's reply is addressed there. A
-[responder](../../components/request-reply/responders.md) mounts a transform that names that
-destination per delivery.
+[responder](../../components/request-reply/responders.md) mounts `ToRequester`, which names
+that destination per delivery.
 
 On the way back the frames are the identity, the literal name `reply`, the headers and the
 payload. The ROUTER sends them to the connection the identity names and takes the identity off.

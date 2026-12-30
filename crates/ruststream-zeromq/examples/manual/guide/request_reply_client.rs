@@ -7,9 +7,6 @@
 //! cargo test --example manual_guide_request_reply_client --features testing
 //! ```
 
-// `request()` is deprecated by the core in favour of `Requester`.
-#![allow(deprecated)]
-
 use std::process::ExitCode;
 
 use ruststream::runtime::cli::run_main;
@@ -18,7 +15,7 @@ use ruststream::schemars::JsonSchema;
 // --8<-- [start:requester]
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::RequestError;
 use ruststream_zeromq::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -35,10 +32,26 @@ struct Order {
     amount_cents: u64,
 }
 
-#[derive(Serialize)]
+/// What the scoring service is asked, and the `Score` that answers it.
+#[derive(Serialize, JsonSchema)]
+#[schemars(crate = "ruststream::schemars")]
 struct ScoreRequest {
     customer: u64,
     amount_cents: u64,
+}
+
+// `#[outgoing(name = "score", response = Score)]` by hand.
+impl OutgoingDestination for ScoreRequest {
+    type Form = FixedName;
+    const DESTINATION: &'static str = "score";
+}
+
+impl MessageHeaders for ScoreRequest {
+    type Contract = NoHeaders;
+}
+
+impl MessageResponse for ScoreRequest {
+    type Response = Score;
 }
 
 #[derive(Deserialize)]
@@ -50,7 +63,7 @@ struct Check;
 
 impl<Entry> Handle<Order, (), Outs<(Entry,)>> for Check
 where
-    Entry: OutEntry<DefaultSlot, Wire: RequestReply>,
+    Entry: OutEntry<DefaultSlot, Wire: Requester>,
 {
     async fn handle(
         &self,
@@ -58,31 +71,40 @@ where
         outs: &Outs<(Entry,)>,
         _ctx: &mut Context<'_>,
     ) -> Result<(), HandlerOutcome> {
-        let request = serde_json::to_vec(&ScoreRequest {
+        let request = ScoreRequest {
             customer: order.customer,
             amount_cents: order.amount_cents,
-        })
-        .map_err(|_| HandlerOutcome::drop())?;
-        let request = OutgoingMessage::new("score", request.as_slice());
-        let answer = match outs.get(DefaultSlot).request(request, ASK_TIMEOUT).await {
-            Ok(answer) => answer,
-            Err(err) => {
-                tracing::warn!(order.id, %err, "no score, asking again later");
-                // The scoring service may have this request already, and then it runs twice.
-                return Err(HandlerOutcome::retry_after(ASK_AGAIN));
-            }
         };
-        let score = serde_json::from_slice::<Score>(answer.payload())
-            .map_err(|_| HandlerOutcome::drop())?;
-        tracing::info!(order.id, score.approved, "order checked");
-        Ok(())
+        match outs
+            .get(DefaultSlot)
+            .message(&request)
+            .request()
+            .response()
+            .await
+        {
+            Ok(score) => {
+                tracing::info!(order.id, score.approved, "order checked");
+                Ok(())
+            }
+            // The response is not a score, and another request brings the same one.
+            Err(error @ RequestError::Decode(_)) => {
+                tracing::error!(order.id, %error, "the score dropped");
+                Err(HandlerOutcome::drop())
+            }
+            Err(error) => {
+                tracing::warn!(order.id, %error, "no score, asking again later");
+                // Unless the error is `NotSent`, the scoring service may have this request
+                // already, and then it runs twice.
+                Err(HandlerOutcome::retry_after(ASK_AGAIN))
+            }
+        }
     }
 }
 
 fn app() -> impl App {
     // The scoring service binds; every requester dials it.
     let scoring = ZmqRpc::new(ZmqEndpoint::connect("tcp://scoring:5557")).bindable();
-    let ask = scoring.bind(ZmqRpcPublish);
+    let ask = scoring.bind(ZmqRpcRequest::default().timeout(ASK_TIMEOUT));
     RustStream::new(AppInfo::new("checkout", "0.1.0"))
         .with_broker(
             ZmqQueue::new(ZmqEndpoint::bind("tcp://0.0.0.0:5555")),

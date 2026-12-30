@@ -11,7 +11,6 @@ use std::future::{Future, ready};
 use std::process::ExitCode;
 
 use ruststream::runtime::cli::run_main;
-use ruststream::runtime::{Outgoing, PublishContext};
 use ruststream::schemars::JsonSchema;
 
 // --8<-- [start:service]
@@ -113,7 +112,7 @@ fn service(jobs: &str, events: &str, scoring: &str) -> RustStream {
         .with_broker(ZmqRpc::new(ZmqEndpoint::bind(scoring)), |b| {
             b.include(subscriber("score", ScoreIt).reply().to("reply").build())
                 .out_reply(ZmqRpcPublish)
-                .transform(ReplyToRequester)
+                .transform(ToRequester)
                 .out_retry(ZmqRpcPublish)
                 .to("score.retry")
         })
@@ -131,32 +130,6 @@ fn main() -> ExitCode {
     run_main(app)
 }
 // --8<-- [end:service]
-
-/// Answers at the `reply-to` address the ROUTER stamped on the request, under the request's
-/// `correlation-id`, as the Request and reply guide shows.
-#[derive(Clone)]
-struct ReplyToRequester;
-
-impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-    type Destination = Names;
-
-    fn apply(
-        &self,
-        out: &mut Outgoing<'_>,
-        _options: &mut Option<Options>,
-        cx: &PublishContext<'_, C>,
-    ) {
-        if let Some(reply_to) = cx.headers().get_shared("reply-to")
-            && let Ok(reply_to) = Str::try_from(reply_to)
-        {
-            out.set_name(reply_to);
-        }
-        if let Some(correlation) = cx.headers().get_shared("correlation-id") {
-            out.headers_mut()
-                .insert(Str::from_static("correlation-id"), correlation);
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

@@ -5,13 +5,10 @@
 //! cargo test --example manual_zmq_publishing_cancellation --features testing
 //! ```
 
-// `request()` is deprecated by the core in favour of `Requester`.
-#![allow(deprecated)]
-
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::RequestError;
 use ruststream::runtime::cli::run_main;
 use ruststream::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -37,9 +34,25 @@ impl MessageHeaders for Order {
     type Contract = NoHeaders;
 }
 
-#[derive(Debug, Serialize)]
+/// The request for a price, and the `Quote` that answers it.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "ruststream::schemars")]
 struct Ask {
     id: u64,
+}
+
+// `#[outgoing(name = "quotes", response = Quote)]` by hand.
+impl OutgoingDestination for Ask {
+    type Form = FixedName;
+    const DESTINATION: &'static str = "quotes";
+}
+
+impl MessageHeaders for Ask {
+    type Contract = NoHeaders;
+}
+
+impl MessageResponse for Ask {
+    type Response = Quote;
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,7 +65,7 @@ struct Price;
 
 impl<Entry> Handle<Order, (), Outs<(Entry,)>> for Price
 where
-    Entry: OutEntry<DefaultSlot, Wire: RequestReply>,
+    Entry: OutEntry<DefaultSlot, Wire: Requester>,
 {
     async fn handle(
         &self,
@@ -60,29 +73,37 @@ where
         outs: &Outs<(Entry,)>,
         _ctx: &mut Context<'_>,
     ) -> Result<(), HandlerOutcome> {
-        let ask = serde_json::to_vec(&Ask { id: order.id }).map_err(|_| HandlerOutcome::drop())?;
-        let request = OutgoingMessage::new("quotes", ask.as_slice());
-        // The timeout is how the handler gives up: dropping a pending request instead would close
-        // its DEALER and lose an answer already on its way.
-        let answer = outs
+        let ask = Ask { id: order.id };
+        // The timeout is how the handler gives up: the request ends by itself and says how.
+        let priced = outs
             .get(DefaultSlot)
-            .request(request, QUOTE_TIMEOUT)
-            .await
-            .map_err(|err| {
-                tracing::warn!(subscription = "orders", order.id, error = %err, "no quote");
-                HandlerOutcome::retry_after(Duration::from_secs(30))
-            })?;
-        let quote = serde_json::from_slice::<Quote>(answer.payload())
-            .map_err(|_| HandlerOutcome::drop())?;
-        tracing::info!(order.id, quote.price, "priced");
-        Ok(())
+            .message(&ask)
+            .timeout(QUOTE_TIMEOUT)
+            .request()
+            .response()
+            .await;
+        match priced {
+            Ok(quote) => {
+                tracing::info!(order.id, quote.price, "priced");
+                Ok(())
+            }
+            // The response is not a quote, and another request brings the same one.
+            Err(error @ RequestError::Decode(_)) => {
+                tracing::error!(subscription = "orders", order.id, %error, "the quote dropped");
+                Err(HandlerOutcome::drop())
+            }
+            Err(error) => {
+                tracing::warn!(subscription = "orders", order.id, %error, "no quote");
+                Err(HandlerOutcome::retry_after(Duration::from_secs(30)))
+            }
+        }
     }
 }
 // --8<-- [end:handler]
 
 fn app() -> impl App {
     let pricing = ZmqRpc::new(ZmqEndpoint::connect("tcp://pricing:5557")).bindable();
-    let quotes = pricing.bind(ZmqRpcPublish);
+    let quotes = pricing.bind(ZmqRpcRequest::default());
     RustStream::new(AppInfo::new("orders", "0.1.0"))
         .with_broker(
             ZmqQueue::new(ZmqEndpoint::bind("tcp://0.0.0.0:5555")),
