@@ -622,6 +622,56 @@ async fn in_process_a_shutdown_ends_a_wait_flooded_with_other_answers() {
     );
 }
 
+/// The wait looks past a bounded number of other answers before it looks at the broker, so a
+/// responder that never stops sending them cannot hold it.
+#[tokio::test]
+async fn in_process_a_wait_begun_behind_a_flood_of_other_answers_sees_the_shutdown() {
+    let (connected, asking) = in_process().await;
+    let mut subscriber = connected.subscribe("echo").await.expect("subscribes");
+    let publisher = connected.publisher();
+    let pending = send(&asking, "echo", b"ask").await.expect("sent");
+    let mut requests = pin!(subscriber.stream());
+    let request = next(&mut requests).await;
+    for _ in 0..10_000 {
+        reply(&publisher, &request, "somebody-else", b"wrong").await;
+    }
+    // Only a wait that has read the whole flood gets here.
+    reply(&publisher, &request, correlation(&request), b"pong").await;
+    connected.shutdown().await.expect("shuts down");
+
+    let outcome = pending.wait().await.map(drop);
+    assert!(
+        matches!(&outcome, Err(NoResponse::Failed(ZmqError::NotConnected))),
+        "{outcome:?}"
+    );
+}
+
+/// A request with no time left is not sent, over sockets and in process alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_with_no_time_is_not_sent_on_either_transport() {
+    let (socket, mut over_sockets, _publisher) = responder(LOOPBACK).await;
+    let (_asking, live) = requester(&socket.bound_address().expect("bound"), GUARD).await;
+    let (connected, local) = in_process().await;
+    let mut within = connected.subscribe("echo").await.expect("subscribes");
+
+    for (asking, requests) in [(live, &mut over_sockets), (local, &mut within)] {
+        let late = asking
+            .send_request(
+                OutgoingMessage::new("echo", b"late".as_slice()),
+                None,
+                Some(Duration::ZERO),
+                FromFramework::__VALUE,
+            )
+            .await
+            .map(drop);
+        assert!(matches!(late, Err(ZmqError::RequestTimeout)), "{late:?}");
+
+        let _pending = send(&asking, "echo", b"control").await.expect("sent");
+        let mut requests = pin!(requests.stream());
+        assert_eq!(next(&mut requests).await.payload(), b"control");
+    }
+}
+
 #[subscriber("jobs")]
 async fn work(job: &Job, Out(model): Out<impl Requester, Model>) -> HandlerOutcome {
     let ask = Ask { n: job.n };

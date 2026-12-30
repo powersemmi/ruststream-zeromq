@@ -18,8 +18,7 @@ The [responders](../request-reply/responders.md) page shows the mount.
 An answer whose requester has gone is refused with [`ZmqError::Send`](./errors.md), naming the reply address.
 
 `ZmqRpc` carries no side in its type: [`ZmqRpc::new`](api:ruststream_zeromq::rpc::ZmqRpc::new) takes an endpoint that binds or one that dials.
-One policy, [`ZmqRpcPublish`](api:ruststream_zeromq::rpc::ZmqRpcPublish), serves both directions.
-It routes answers through the responder's ROUTER.
+The [`ZmqRpcPublish`](api:ruststream_zeromq::rpc::ZmqRpcPublish) policy routes answers through the responder's ROUTER.
 The [`ZmqRpcRequest`](api:ruststream_zeromq::ZmqRpcRequest) policy pairs a requester that sends [requests](../request-reply/index.md), each over a DEALER socket of its own.
 [`rpc::prelude`](api:ruststream_zeromq::rpc::prelude) offers the two policies as `Publish` and `Request`.
 
