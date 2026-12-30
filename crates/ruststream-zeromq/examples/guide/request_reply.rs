@@ -6,10 +6,6 @@
 //! cargo test --example guide_request_reply --features testing
 //! ```
 
-// The prelude's `Outgoing` is the derive; the publish pipeline's message of the same name is the
-// type a transform rewrites.
-use ruststream::runtime::{Outgoing, PublishContext};
-
 // --8<-- [start:responder]
 use ruststream_zeromq::rpc::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -50,41 +46,13 @@ fn app() -> impl App {
             // A responder addresses no retry copies, so the mount names where they go.
             b.include(score)
                 .out_reply(Publish)
-                .transform(ReplyToRequester)
+                .transform(ToRequester)
                 .out_retry(Publish)
                 .to("score.retry")
         },
     )
 }
 // --8<-- [end:responder]
-
-// --8<-- [start:transform]
-/// Answers at the `reply-to` address the ROUTER stamped on the request, under the request's
-/// `correlation-id`.
-#[derive(Clone)]
-struct ReplyToRequester;
-
-impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-    type Destination = Names;
-
-    fn apply(
-        &self,
-        out: &mut Outgoing<'_>,
-        _options: &mut Option<Options>,
-        cx: &PublishContext<'_, C>,
-    ) {
-        if let Some(reply_to) = cx.headers().get_shared("reply-to")
-            && let Ok(reply_to) = Str::try_from(reply_to)
-        {
-            out.set_name(reply_to);
-        }
-        if let Some(correlation) = cx.headers().get_shared("correlation-id") {
-            out.headers_mut()
-                .insert(Str::from_static("correlation-id"), correlation);
-        }
-    }
-}
-// --8<-- [end:transform]
 
 #[cfg(test)]
 mod tests {

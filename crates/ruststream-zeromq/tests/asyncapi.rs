@@ -8,7 +8,6 @@
 
 use ruststream::asyncapi::build_spec;
 use ruststream::prelude::*;
-use ruststream::runtime::{Outgoing, PublishContext};
 use ruststream_zeromq::{
     ZmqEndpoint, ZmqFanout, ZmqFanoutPublish, ZmqQueue, ZmqQueuePublish, ZmqRpc, ZmqRpcPublish,
 };
@@ -38,27 +37,6 @@ async fn watch(job: &Job) -> Done {
 #[subscriber("greeter", reply("reply"))]
 async fn greet(job: &Job) -> Done {
     Done { id: job.id }
-}
-
-/// Answers the peer that asked, which is what puts a reply address on the operation.
-#[derive(Clone)]
-struct ReplyToRequester;
-
-impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-    type Destination = Names;
-
-    fn apply(
-        &self,
-        out: &mut Outgoing<'_>,
-        _options: &mut Option<Options>,
-        cx: &PublishContext<'_, C>,
-    ) {
-        if let Some(reply_to) = cx.headers().get_shared("reply-to")
-            && let Ok(reply_to) = Str::try_from(reply_to)
-        {
-            out.set_name(reply_to);
-        }
-    }
 }
 
 fn document(app: &RustStream) -> Value {
@@ -159,7 +137,7 @@ fn a_responder_reports_where_a_client_reads_the_reply_address() {
         |b| {
             b.include(greet)
                 .out_reply(ZmqRpcPublish)
-                .transform(ReplyToRequester)
+                .transform(ToRequester)
         },
     );
 
@@ -176,7 +154,7 @@ fn a_responder_channel_reports_no_name_frame() {
         |b| {
             b.include(greet)
                 .out_reply(ZmqRpcPublish)
-                .transform(ReplyToRequester)
+                .transform(ToRequester)
         },
     );
 

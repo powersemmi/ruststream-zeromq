@@ -8,9 +8,6 @@
 //! cargo test --example zmq_asyncapi --features asyncapi
 //! ```
 
-// The prelude's `Outgoing` is the derive; the publish pipeline's message of the same name is the
-// type a transform rewrites.
-use ruststream::runtime::{Outgoing, PublishContext};
 use serde::{Deserialize, Serialize};
 
 use ruststream_zeromq::Connect;
@@ -54,31 +51,6 @@ async fn greet(request: &Greeting) -> Answer {
     }
 }
 
-/// Answers at the `reply-to` address the ROUTER stamped on the request, under the request's
-/// `correlation-id`.
-#[derive(Clone)]
-struct ReplyToRequester;
-
-impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-    type Destination = Names;
-
-    fn apply(
-        &self,
-        out: &mut Outgoing<'_>,
-        _options: &mut Option<Options>,
-        cx: &PublishContext<'_, C>,
-    ) {
-        if let Some(reply_to) = cx.headers().get_shared("reply-to")
-            && let Ok(reply_to) = Str::try_from(reply_to)
-        {
-            out.set_name(reply_to);
-        }
-        if let Some(correlation) = cx.headers().get_shared("correlation-id") {
-            out.headers_mut()
-                .insert(Str::from_static("correlation-id"), correlation);
-        }
-    }
-}
 // --8<-- [end:replies]
 
 // --8<-- [start:server]
@@ -104,7 +76,7 @@ fn app() -> impl App {
         .with_broker_labeled("rpc", greeter(), |b| {
             b.include(greet)
                 .out_reply(ZmqRpcPublish)
-                .transform(ReplyToRequester)
+                .transform(ToRequester)
                 .out_retry(ZmqRpcPublish)
                 .to("greeter.retry")
         })

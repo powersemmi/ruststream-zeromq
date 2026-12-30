@@ -10,15 +10,9 @@
 //! cargo test --example zmq_request_reply --features testing
 //! ```
 
-// `request()` is deprecated by the core in favour of `Requester`.
-#![allow(deprecated)]
-
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
-// The prelude's `Outgoing` is the derive; the publish pipeline's message of the same name is the
-// type a transform rewrites.
-use ruststream::runtime::{Outgoing, PublishContext};
+use ruststream::runtime::RequestError;
 use serde::{Deserialize, Serialize};
 
 use ruststream_zeromq::prelude::*;
@@ -29,8 +23,9 @@ struct Name {
     who: String,
 }
 
+/// Whom to greet, and the `Answer` the request gets.
 #[derive(Debug, PartialEq, Deserialize, Serialize, Outgoing)]
-#[outgoing(name = "greeter")]
+#[outgoing(name = "greeter", response = Answer)]
 struct Greeting {
     who: String,
 }
@@ -43,21 +38,25 @@ struct Answer {
 
 // --8<-- [start:request]
 #[subscriber("names")]
-async fn ask(name: &Name, Out(greeter): Out<impl RequestReply>) -> HandlerOutcome {
-    let Ok(greeting) = serde_json::to_vec(&Greeting {
+async fn ask(name: &Name, Out(greeter): Out<impl Requester>) -> HandlerOutcome {
+    let greeting = Greeting {
         who: name.who.clone(),
-    }) else {
-        return HandlerOutcome::drop();
     };
-    let request = OutgoingMessage::new("greeter", greeting.as_slice());
-    let Ok(answer) = greeter.request(request, Duration::from_secs(5)).await else {
-        return HandlerOutcome::retry_after(Duration::from_secs(1));
-    };
-    let Ok(answer) = serde_json::from_slice::<Answer>(answer.payload()) else {
-        return HandlerOutcome::drop();
-    };
-    tracing::info!(answer = %answer.text, "greeted");
-    HandlerOutcome::ack()
+    match greeter.message(&greeting).request().response().await {
+        Ok(answer) => {
+            tracing::info!(answer = %answer.text, "greeted");
+            HandlerOutcome::ack()
+        }
+        // The response is not an answer, and another request brings the same one.
+        Err(error @ RequestError::Decode(_)) => {
+            tracing::error!(subscription = "names", %error, "the greeter's answer dropped");
+            HandlerOutcome::drop()
+        }
+        Err(error) => {
+            tracing::warn!(subscription = "names", %error, "no answer, asking again later");
+            HandlerOutcome::retry_after(Duration::from_secs(1))
+        }
+    }
 }
 // --8<-- [end:request]
 
@@ -70,48 +69,19 @@ async fn greet(request: &Greeting) -> Answer {
         text: format!("hello {}", request.who),
     }
 }
-
-/// Answers at the `reply-to` address the ROUTER stamped on the request, under the request's
-/// `correlation-id`.
-#[derive(Clone)]
-struct ReplyToRequester;
-
-// The transform reads the delivery being answered, so it names `ForReply`, and it names the
-// destination per delivery, so it declares `Names`. Both headers are taken with `get_shared`,
-// which hands them over as the buffer the request arrived in.
-impl<C, Options> PublishTransform<ForReply<C>, Options> for ReplyToRequester {
-    type Destination = Names;
-
-    fn apply(
-        &self,
-        out: &mut Outgoing<'_>,
-        _options: &mut Option<Options>,
-        cx: &PublishContext<'_, C>,
-    ) {
-        if let Some(reply_to) = cx.headers().get_shared("reply-to")
-            && let Ok(reply_to) = Str::try_from(reply_to)
-        {
-            out.set_name(reply_to);
-        }
-        if let Some(correlation) = cx.headers().get_shared("correlation-id") {
-            out.headers_mut()
-                .insert(Str::from_static("correlation-id"), correlation);
-        }
-    }
-}
 // --8<-- [end:responder]
 
 // --8<-- [start:app]
 #[ruststream::app]
 fn app() -> impl App {
     let rpc = ZmqRpc::new(ZmqEndpoint::bind("tcp://0.0.0.0:5557")).bindable();
-    let to_greeter = rpc.bind(ZmqRpcPublish);
+    let to_greeter = rpc.bind(ZmqRpcRequest::default().timeout(Duration::from_secs(5)));
     RustStream::new(AppInfo::new("greeter", "0.1.0"))
         .with_broker(rpc, |b| {
             // A responder addresses no retry copies, so the mount names where they go.
             b.include(greet)
                 .out_reply(ZmqRpcPublish)
-                .transform(ReplyToRequester)
+                .transform(ToRequester)
                 .out_retry(ZmqRpcPublish)
                 .to("greeter.retry")
         })

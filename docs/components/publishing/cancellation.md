@@ -15,17 +15,15 @@ A publish waits while the peer applies [back-pressure](../../architecture/backpr
 The client takes a message whole or not at all, so a publish that is dropped, on [`ZmqQueue`](../broker/zmq-queue.md), on [`ZmqFanout`](../broker/zmq-fanout.md) or as a reply, sends nothing.
 The publisher sends the next message as if the dropped one had not been tried.
 
-Dropping a [request](../request-reply/index.md) closes the DEALER socket it went out on, as running out of its timeout does.
-A request no peer has taken is withdrawn and never runs.
-One already on the wire may run the responder's handler, and its answer reaches nobody.
-So a handler bounds a request through its timeout, which ends the wait cleanly and returns [`ZmqError::RequestTimeout`](../broker/errors.md).
+Dropping a [request](../request-reply/index.md#how-a-request-ends) closes the DEALER socket it goes out on.
+So a handler bounds a request through its timeout, which ends the wait and says whether the request was sent.
 
 [Request and reply](../../guides/request-reply.md) gives up on a request through its timeout and asks again later.
 
 ## Example
 
 The handler asks the pricing service for a quote and waits at most two seconds.
-With no quote in time it settles the order as a retry in thirty seconds.
+With no quote in time it settles the order as a retry in thirty seconds, and it drops an order whose quote does not decode.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

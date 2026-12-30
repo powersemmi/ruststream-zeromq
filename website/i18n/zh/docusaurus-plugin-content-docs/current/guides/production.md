@@ -99,7 +99,8 @@ ZeroMQ 在服务之间没有服务器，因此原本由 Broker 决定的事情�
 它会先让正在运行的处理器执行完，因此在发布中等待的处理器会推迟关闭。
 [`shutdown_timeout`](api:ruststream::runtime::RustStream::shutdown_timeout) 为这段等待设定上限。
 此后，先前交出的发布者以 [`ZmqError::NotConnected`](../components/broker/shutdown.md) 失败，而不是向空无一物的连接发送。
-被关闭的套接字仍会投递它已接收的消息，但尚未被任何对端取走的[请求](../components/request-reply/index.md)除外，它随调用结束而撤回。
+被关闭的套接字仍会投递它已接收的消息；[请求](../components/request-reply/index.md)的套接字是例外，它丢弃尚未发到线路上的内容。
+关闭会立即结束正在等待响应的请求。
 每一次发布都可以安全地取消（[取消](../components/publishing/cancellation.md)）；请求由它的超时限定。
 
 ## 测试配置 {/* #testing-the-configuration */}

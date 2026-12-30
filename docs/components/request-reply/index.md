@@ -1,6 +1,6 @@
 ---
 title: Request-reply
-description: "request sends over a DEALER of its own and resolves with the answer matching its correlation-id, or RequestTimeout."
+description: "ZmqRpcRequest, Request in the rpc prelude, gives a handler a requester that sends typed requests over DEALER/ROUTER and reads the correlated response."
 ---
 
 import Tabs from '@theme/Tabs';
@@ -8,31 +8,43 @@ import TabItem from '@theme/TabItem';
 
 # Request-reply
 
-`request` sends over a DEALER of its own and resolves with the answer matching its `correlation-id`, or `RequestTimeout`.
+[`ZmqRpcRequest`](api:ruststream_zeromq::ZmqRpcRequest), `Request` in the [`rpc` prelude](../broker/prelude.md), gives a handler a requester over DEALER/ROUTER.
 
-[`ZmqRpcPublisher`](api:ruststream_zeromq::rpc::ZmqRpcPublisher) implements the core's [`RequestReply`](api:ruststream::RequestReply) capability, and it is the only publisher of the crate that does.
-A handler bounds its slot `Out<impl RequestReply>`, and the mount site binds `ZmqRpcPublish` to it.
-[`request(message, timeout)`](api:ruststream::RequestReply::request) takes an [`OutgoingMessage`](api:ruststream::OutgoingMessage) of bytes the handler encoded, and its name is the name frame of the request.
-The request goes to the broker directly, past the slot's transforms and the app's publish layers.
+The handler bounds its slot `Out<impl Requester>` and sends a typed request with `.message(&value).request().response()`.
+The request type names its address and its response in `#[outgoing(name = "..", response = ..)]`, and the codec encodes the one and decodes the other.
+The mount site gives the slot the `Request` policy, and the runtime pairs it into a [`ZmqRequester`](api:ruststream_zeromq::ZmqRequester) at startup.
+A request goes through the slot's transforms and the app's publish layers, as a publish does.
+The other side of the exchange is a [responder](./responders.md).
 
 Each request opens a DEALER socket of its own and dials the broker's endpoint, with the frames [Identity frame](../wire/identity.md) shows.
-The request is queued to the broker's endpoint until its peer is up; an address that is wrong in itself returns [`ZmqError::Endpoint`](../broker/errors.md) at once.
-A name nobody knows yet is looked up again until it is found, inside the timeout: nothing is queued meanwhile, and a name that stays unknown ends the call with `RequestTimeout`.
-The request carries a `correlation-id` header: the one the caller set, or a fresh one.
-The DEALER keeps reading until an answer carries the same id, and the call returns that answer as a [`ZmqMessage`](api:ruststream_zeromq::ZmqMessage), which the handler decodes.
-With no matching answer within the timeout, the call returns `ZmqError::RequestTimeout`.
-The [responder](./responders.md) on the other side copies the id onto its answer.
+It carries a `correlation-id` header: the one the caller set, or a fresh one.
+The response is the first answer on that socket with the same id.
 
-The end of the call, by its timeout or by a dropped future, withdraws a request no peer has taken: a responder that comes up later does not run it.
-Once the request is on the wire the responder's handler may run, and the answer reaches nobody, so a request sent again can run twice.
-The timeout is the way to give up on a request, as [Cancellation](../publishing/cancellation.md) describes.
-After shutdown a request returns `ZmqError::NotConnected`.
+## How a request ends
+
+A request waits 10 seconds unless the policy's [`timeout`](api:ruststream_zeromq::ZmqRpcRequest::timeout) or the `.timeout(..)` step of the call says otherwise.
+The time starts with the call and covers the lookup of the responder's name, the wait for the responder and the wait for the response.
+The request is sent once a responder is connected.
+
+The error says whether the request may have been carried out.
+
+- [`RequestError::NotSent`](api:ruststream::runtime::RequestError): no peer got the request, so repeating it is safe. A name nobody knows, a refused endpoint, no responder within the time and a shutdown before the sending end this way.
+- [`RequestError::TimedOut`](api:ruststream::runtime::RequestError) and [`RequestError::Failed`](api:ruststream::runtime::RequestError): the request may have been carried out, so repeating it may do the work twice.
+
+A shutdown ends a waiting request at once: before the sending as `NotSent`, after it as `Failed`.
+A responder that restarts with a request in hand does not answer it, and the request waits out its time.
+Running out of time is logged with the address and the name.
+
+Dropping a request before its response withdraws it if it is not on the wire yet.
+So a request dropped right after `.request().await` may be lost although the sending gave no error.
+A message that expects no response goes through a plain [publish](../publishing/index.md).
 
 [Request and reply](../../guides/request-reply.md) asks a scoring service about each order from inside a handler.
 
 ## Example
 
 A handler on a queue asks the greeter for each name it receives, and acknowledges once the answer came back.
+It drops the message when the answer does not decode, and retries it on every other error.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

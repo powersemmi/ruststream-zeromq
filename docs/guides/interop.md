@@ -33,7 +33,7 @@ A peer in C, C++ or another language composes the same frames with its own bindi
 The service binds three endpoints.
 `jobs` on port 5555 is a [`ZmqQueue`](../components/broker/zmq-queue.md) that takes the jobs a PUSH sends.
 Each worked job is announced as `jobs.done` on the [`ZmqFanout`](../components/broker/zmq-fanout.md) on port 5556.
-`score` on port 5557 answers requests on a [`ZmqRpc`](../components/broker/zmq-rpc.md); `ReplyToRequester` is the transform of [Request and reply](request-reply.md).
+`score` on port 5557 answers requests on a [`ZmqRpc`](../components/broker/zmq-rpc.md); `ToRequester` sends each answer back, as in [Request and reply](request-reply.md).
 
 ## The three frames
 
@@ -115,6 +115,9 @@ The headers carry the request's `correlation-id`, so a DEALER with several reque
 ```text
 b'reply' b'correlation-id: 42' {'customer': 3, 'approved': True}
 ```
+
+`ToRequester` answers a peer that matches its answers by the `correlation-id` header.
+A peer that matches answers by anything else needs a publish transform of its own.
 
 ## Codecs
 
