@@ -378,6 +378,8 @@ impl<Env: Envelope> ZmqRpc<Env> {
     ///         b.include(greet)
     ///             .out_reply(Publish)
     ///             .transform(ToRequester)
+    ///             .out_retry(Publish)
+    ///             .to("greeter.retry")
     ///     })
     /// }
     /// ```
@@ -1072,6 +1074,8 @@ impl ZmqRpcPublish {
     ///             b.include(greet)
     ///                 .out_reply(Publish.envelope(NoOp))
     ///                 .transform(ToRequester)
+    ///                 .out_retry(Publish)
+    ///                 .to("greeter.retry")
     ///         },
     ///     )
     /// }
