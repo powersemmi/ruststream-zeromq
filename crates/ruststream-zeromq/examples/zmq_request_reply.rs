@@ -10,6 +10,9 @@
 //! cargo test --example zmq_request_reply --features testing
 //! ```
 
+// `request()` is deprecated by the core in favour of `Requester`.
+#![allow(deprecated)]
+
 use std::time::Duration;
 
 use ruststream::OutgoingMessage;

@@ -1,5 +1,9 @@
 //! The integration suite, one test binary: each file under `tests/` is a module of it.
 
+// The suite drives the publishers at the broker's own surface, `publish` and `request()`, which
+// the core deprecates for services: what a broker refuses is read where the broker returns it.
+#![allow(deprecated)]
+
 mod asyncapi;
 mod back_pressure;
 mod binding_publisher;
