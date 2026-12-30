@@ -316,6 +316,11 @@ impl Bus {
         Ok(())
     }
 
+    /// Whether a subscription of this broker is open.
+    pub(crate) fn has_subscription(&self) -> bool {
+        !self.state().subscriptions.is_empty()
+    }
+
     /// Connects a DEALER of this service at `identity`, and returns what it receives.
     pub(crate) fn open_inbox(&self, identity: Bytes) -> mpsc::UnboundedReceiver<WireMessage> {
         let (tx, rx) = mpsc::unbounded_channel();

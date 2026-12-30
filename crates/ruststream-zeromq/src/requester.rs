@@ -20,10 +20,12 @@ use tokio::time::{Instant, Timeout, sleep, timeout};
 use crate::bindings::{self, SocketPair};
 use crate::common::{DEFAULT_READ_AHEAD, Lifecycle, Waits, send};
 use crate::dial;
+#[cfg(feature = "testing")]
+use crate::endpoint::Side;
 use crate::envelope::{self, Envelope, Enveloped, Frames, Pattern};
 use crate::error::ZmqError;
 #[cfg(feature = "testing")]
-use crate::in_process::Dealer;
+use crate::in_process::{Bus, Dealer};
 use crate::message::ZmqMessage;
 #[cfg(feature = "asyncapi")]
 use crate::rpc::REPLY_ADDRESS_LOCATION;
@@ -496,6 +498,36 @@ async fn reach(
     }
 }
 
+/// What [`reach`] waits for, on the in-process transport: on an endpoint this service binds, the
+/// responder that binds it. On an endpoint it dials, the responder is another process, which is
+/// taken to be there.
+#[cfg(feature = "testing")]
+async fn reach_in_process(
+    lifecycle: &Lifecycle,
+    bus: &Bus,
+    address: &str,
+    limit: Limit,
+) -> Result<(), ZmqError> {
+    // A DEALER that dials port zero never meets the responder that binds it later, on a port the
+    // system chooses.
+    let reachable = !address.ends_with(":0") || lifecycle.local_listener().is_some();
+    while !limit.passed() {
+        lifecycle.ensure_open()?;
+        if lifecycle.endpoint.side() == Side::Connect
+            || (reachable && lifecycle.local_listener().is_some() && bus.has_subscription())
+        {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            () = dial::shutdown(lifecycle.closing()) => return Err(ZmqError::NotConnected),
+            // The client dials again as often.
+            () = sleep(limit.left().min(dial::RECONNECT)) => {}
+        }
+    }
+    Err(ZmqError::RequestTimeout)
+}
+
 /// Hands the request to the connected DEALER. This is the one boundary of "sent": an error here
 /// means the socket has not taken the message, and after it returns `Ok` nothing says so.
 async fn hand_over(
@@ -538,10 +570,13 @@ impl<Env: Envelope> ZmqRpcPublisher<Env> {
 
         #[cfg(feature = "testing")]
         if let Some(bus) = lifecycle.in_process_bus() {
-            // As over sockets, a request whose time is over is not handed over.
-            if limit.passed() {
-                limit.report(NOT_SENT, &address, &name);
-                return Err(ZmqError::RequestTimeout);
+            // Boxed, so the harness's wait does not grow the future of every request.
+            let reached = Box::pin(reach_in_process(lifecycle, bus, &address, limit)).await;
+            if let Err(error) = reached {
+                if matches!(error, ZmqError::RequestTimeout) {
+                    limit.report(NOT_SENT, &address, &name);
+                }
+                return Err(error);
             }
             let local = lifecycle.local_listener().is_some();
             let awaited =

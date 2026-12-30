@@ -11,7 +11,7 @@ use futures::{Stream, StreamExt, future::join_all, poll};
 use omq_tokio::{Context as Zmq, Message, Options, SocketType};
 use ruststream::codec::JsonCodec;
 use ruststream::runtime::{PublishExt, RequestError};
-use ruststream::testing::{InProcess, TestApp};
+use ruststream::testing::{InProcess, TestApp, TestableBroker};
 use ruststream::{
     Broker, ConnectedBroker, FromFramework, IncomingMessage, NoResponse, OutgoingMessage,
     PendingResponse, PublishPolicy, Publisher, Requester, Subscribe, Subscriber,
@@ -695,6 +695,70 @@ async fn a_request_with_no_time_is_not_sent_on_either_transport() {
         let mut requests = pin!(requests.stream());
         assert_eq!(next(&mut requests).await.payload(), b"control");
     }
+}
+
+/// A broker that binds `address` with no responder on it yet, over sockets and in process.
+async fn both_without_a_responder(address: &str) -> [ConnectedZmqRpc; 2] {
+    let broker = || ZmqRpc::new(ZmqEndpoint::bind(address.to_owned()));
+    [
+        broker().connect().await.expect("connects"),
+        broker().connect_in_process().await.expect("connects"),
+    ]
+}
+
+/// A service that binds the endpoint and has no responder on it: nobody gets the request, on
+/// either transport.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bound_endpoint_without_a_responder_is_not_sent_on_either_transport() {
+    for address in [LOOPBACK.to_owned(), free_address()] {
+        for connected in both_without_a_responder(&address).await {
+            let asking = Request::default()
+                .timeout(SHORT)
+                .pair(&connected)
+                .await
+                .expect("pairs");
+
+            let asked = send(&asking, "echo", b"ask").await.map(drop);
+
+            assert!(matches!(asked, Err(ZmqError::RequestTimeout)), "{asked:?}");
+            assert_eq!(connected.published("echo").len(), 0);
+        }
+    }
+}
+
+/// The request waits for a responder of its own service that opens within the time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_responder_that_opens_within_the_time_is_reached_on_either_transport() {
+    for connected in both_without_a_responder(&free_address()).await {
+        let asking = Request::default()
+            .timeout(GUARD)
+            .pair(&connected)
+            .await
+            .expect("pairs");
+        let mut asked = pin!(send(&asking, "echo", b"ask"));
+        assert!(poll!(asked.as_mut()).is_pending());
+
+        let mut subscriber = connected.subscribe("echo").await.expect("subscribes");
+        let _pending = asked.await.expect("sent");
+
+        let mut requests = pin!(subscriber.stream());
+        assert_eq!(next(&mut requests).await.payload(), b"ask");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_process_a_shutdown_while_waiting_for_a_responder_is_not_sent() {
+    let (connected, asking) = in_process().await;
+    let mut asked = pin!(send(&asking, "echo", b"ask"));
+    assert!(poll!(asked.as_mut()).is_pending());
+
+    connected.shutdown().await.expect("shuts down");
+
+    let outcome = poll!(asked.as_mut()).map(|asked| asked.map(drop));
+    assert!(
+        matches!(outcome, Poll::Ready(Err(ZmqError::NotConnected))),
+        "{outcome:?}"
+    );
 }
 
 #[subscriber("jobs")]
