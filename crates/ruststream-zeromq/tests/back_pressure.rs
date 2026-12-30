@@ -520,7 +520,7 @@ mod two_addresses {
         }
 
         /// What tells a lost alert (its job was finished) from a lost job.
-        fn account(&self) -> String {
+        fn report(&self) -> String {
             let (lost_alerts, lost_jobs): (BTreeSet<u64>, BTreeSet<u64>) = self
                 .missing()
                 .into_iter()
@@ -646,7 +646,7 @@ mod two_addresses {
         let run = run(false).await;
         assert_eq!(run.fed, JOBS);
         // The leave frees nothing this stream may wait for: all of it has to arrive before.
-        assert_eq!(run.before_leave.len(), JOBS, "{}", run.account());
+        assert_eq!(run.before_leave.len(), JOBS, "{}", run.report());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -657,6 +657,6 @@ mod two_addresses {
             "all {} alerts passed the stuck address",
             run.fed
         );
-        assert!(run.missing().is_empty(), "{}", run.account());
+        assert!(run.missing().is_empty(), "{}", run.report());
     }
 }
