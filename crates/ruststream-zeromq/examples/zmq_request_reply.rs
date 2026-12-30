@@ -78,10 +78,10 @@ fn app() -> impl App {
     let to_greeter = rpc.bind(ZmqRpcRequest::default().timeout(Duration::from_secs(5)));
     RustStream::new(AppInfo::new("greeter", "0.1.0"))
         .with_broker(rpc, |b| {
-            // A responder addresses no retry copies, so the mount names where they go.
             b.include(greet)
                 .out_reply(ZmqRpcPublish)
                 .transform(ToRequester)
+                // A mount has to fill the retry slot. `ZmqRpcPublish` carries no copy: it answers only.
                 .out_retry(ZmqRpcPublish)
                 .to("greeter.retry")
         })

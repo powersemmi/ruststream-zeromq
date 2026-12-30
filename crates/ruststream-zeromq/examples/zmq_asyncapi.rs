@@ -77,6 +77,7 @@ fn app() -> impl App {
             b.include(greet)
                 .out_reply(ZmqRpcPublish)
                 .transform(ToRequester)
+                // A mount has to fill the retry slot. `ZmqRpcPublish` carries no copy: it answers only.
                 .out_retry(ZmqRpcPublish)
                 .to("greeter.retry")
         })

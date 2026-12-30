@@ -67,6 +67,7 @@ pub use crate::requester::ZmqRpcRequest as Request;
 ///             b.include(greet)
 ///                 .out_reply(Publish)
 ///                 .transform(ToRequester)
+///                 // A mount has to fill the retry slot. `Publish` carries no copy: it answers only.
 ///                 .out_retry(Publish)
 ///                 .to("greeter.retry")
 ///         },
@@ -322,6 +323,7 @@ impl ZmqRpc {
     ///             b.include(score)
     ///                 .out_reply(Publish)
     ///                 .transform(ToRequester)
+    ///                 // A mount has to fill the retry slot. `Publish` carries no copy: it answers only.
     ///                 .out_retry(Publish)
     ///                 .to("score.retry")
     ///         },
@@ -378,6 +380,7 @@ impl<Env: Envelope> ZmqRpc<Env> {
     ///         b.include(greet)
     ///             .out_reply(Publish)
     ///             .transform(ToRequester)
+    ///             // A mount has to fill the retry slot. `Publish` carries no copy: it answers only.
     ///             .out_retry(Publish)
     ///             .to("greeter.retry")
     ///     })
@@ -436,6 +439,7 @@ impl<Env: Envelope> ZmqRpc<Env> {
     ///         b.include(lookup)
     ///             .out_reply(Publish)
     ///             .transform(ToRequester)
+    ///             // A mount has to fill the retry slot. `Publish` carries no copy: it answers only.
     ///             .out_retry(Publish)
     ///             .to("customers.retry")
     ///     })
@@ -592,11 +596,14 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
     ///
     /// The name a responder subscribes under is not a publish destination on this pattern:
     /// [`ZmqRpcPublisher`] routes to the peer identity a request carried and refuses a plain
-    /// name, so a copy published under the subscription name would reach nothing. A registration
-    /// that binds `.out_retry(..)` over a responder therefore has to say where the copies go,
-    /// with `.to("name")` or with a transform that names one per delivery, and one that says
-    /// neither is refused before the subscription opens. Ask a requester again rather than
-    /// retrying its request from the responder side.
+    /// name, so it carries no retry copy and no dead letter. A registration that binds
+    /// `.out_retry(..)` over a responder therefore says where the copies go, with `.to("name")`
+    /// or with a transform that names one per delivery, and one that says neither is refused
+    /// before the subscription opens. A responder that retries sends its copies to a queue of
+    /// its service, `.out_retry(token).to("name")` with the token of a bound
+    /// [`ZmqQueue`](crate::ZmqQueue), and the handler on that queue answers through a token of
+    /// this broker. A responder that does not retry leaves the request unanswered, and the
+    /// requester asks again once its time runs out.
     type Copies = NamedCopies;
 
     async fn subscribe(&self, name: &str) -> Result<Self::Subscriber, Self::Error> {
@@ -762,7 +769,7 @@ pub(crate) fn read_request<Env: Envelope>(
 ///                 tracing::info!(text = %answer.text, "reply");
 ///                 Ok(())
 ///             })
-///             // A responder addresses no retry copies, so the mount says where they go.
+///             // A mount has to fill the retry slot. `Publish` carries no copy: it answers only.
 ///             .include(greet)
 ///             .out_reply(Publish)
 ///             .transform(ToRequester)
@@ -1024,6 +1031,7 @@ fn rand_suffix() -> [u8; 8] {
 ///             b.include(greet)
 ///                 .out_reply(ZmqRpcPublish)
 ///                 .transform(ToRequester)
+///                 // A mount has to fill the retry slot. `ZmqRpcPublish` carries no copy: it answers only.
 ///                 .out_retry(ZmqRpcPublish)
 ///                 .to("greeter.retry")
 ///         },
@@ -1074,6 +1082,7 @@ impl ZmqRpcPublish {
     ///             b.include(greet)
     ///                 .out_reply(Publish.envelope(NoOp))
     ///                 .transform(ToRequester)
+    ///                 // A mount has to fill the retry slot. `Publish` carries no copy: it answers only.
     ///                 .out_retry(Publish)
     ///                 .to("greeter.retry")
     ///         },

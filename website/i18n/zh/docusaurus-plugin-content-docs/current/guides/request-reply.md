@@ -42,6 +42,7 @@ ROUTER 套接字知道每个请求来自哪个对端。
 挂载点为每个请求替换它。
 
 应答方要指定它的[重试副本](../components/settlement/out-retry.md)发往何处：`.out_retry(Publish).to("score.retry")`。
+`ZmqRpc` 的 `Publish` 不承载任何副本，因此[需要重试的应答方](../components/request-reply/responders.md#a-responder-that-retries)把副本发到自己的队列。
 请求的副本没有自己的地址，因此没有 `.to(..)` 的 `.out_retry(..)` 无法编译，没有重试槽的挂载会在启动时被拒绝。
 应答方也不接收批：在它上面调用 `.batch(..)` 无法编译，因为每个答案都发往各自的对端。
 
