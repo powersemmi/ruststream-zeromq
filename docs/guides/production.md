@@ -95,11 +95,11 @@ The generated AsyncAPI document reports each endpoint's host and port without cr
 ## Shutdown
 
 On shutdown the service stops its subscriptions and closes its sockets.
-It lets the handlers in flight finish first, so a handler that waits in a publish holds the shutdown.
+It lets the handlers in flight finish first, so a handler that waits in a publish or for the response to a request holds the shutdown.
 [`shutdown_timeout`](api:ruststream::runtime::RustStream::shutdown_timeout) bounds it.
 A publisher handed out earlier then fails with [`ZmqError::NotConnected`](../components/broker/shutdown.md) instead of sending into nothing.
 A socket that is closed still delivers what it accepted, except the socket of a [request](../components/request-reply/index.md), which drops what is not on the wire yet.
-A shutdown ends a waiting request at once.
+A request that waits outside a handler ends as its broker shuts down.
 Every publish is safe to cancel ([Cancellation](../components/publishing/cancellation.md)); a request is bounded by its timeout.
 
 ## Testing the configuration
