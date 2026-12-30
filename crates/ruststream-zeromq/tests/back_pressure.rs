@@ -354,6 +354,8 @@ mod two_addresses {
         let to_alerts = alerts.bind(Publish);
         let jobs = ZmqQueue::new(ZmqEndpoint::bind(at.quote_jobs.clone()));
         let app = RustStream::new(AppInfo::new("market", "0.0.0"))
+            // A handler that never finishes must not keep the test from reporting its job.
+            .shutdown_timeout(Duration::from_secs(10))
             .on_startup(async move |()| Ok::<_, Infallible>(market));
         let app = if one_handler {
             app.with_broker(jobs, |b| {
