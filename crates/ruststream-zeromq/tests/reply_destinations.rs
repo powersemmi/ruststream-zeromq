@@ -7,7 +7,6 @@
 #![cfg(feature = "testing")]
 
 use std::io;
-use std::net::TcpListener;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -23,6 +22,8 @@ use ruststream::{
 use ruststream_zeromq::{ZmqEndpoint, ZmqQueue, ZmqQueuePublish, ZmqRpc, ZmqRpcPublish};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
+
+use crate::loopback::address;
 
 #[derive(Debug, Deserialize, PartialEq, Serialize, Outgoing)]
 struct Job {
@@ -217,11 +218,8 @@ async fn a_publish_the_bound_queue_would_hand_back_is_refused_in_the_sockets_wor
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_name_on_a_bound_queue_is_refused_as_it_opens() {
     // A fixed port: a second bind of port 0 would take another ephemeral port and succeed.
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port")
-        .port();
-    let socket = ZmqQueue::new(ZmqEndpoint::bind(format!("tcp://127.0.0.1:{port}")))
+    let address = address();
+    let socket = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
         .connect()
         .await
         .expect("the queue connects");
@@ -231,7 +229,7 @@ async fn a_second_name_on_a_bound_queue_is_refused_as_it_opens() {
         "the socket refuses a second bind"
     );
 
-    let in_process = ZmqQueue::new(ZmqEndpoint::bind(format!("tcp://127.0.0.1:{port}")))
+    let in_process = ZmqQueue::new(ZmqEndpoint::bind(address))
         .connect_in_process()
         .await
         .expect("the queue connects in process");

@@ -4,7 +4,6 @@
 #![allow(clippy::future_not_send)]
 
 use std::convert::Infallible;
-use std::net::TcpListener;
 use std::time::Duration;
 
 use omq_tokio::{Context as Zmq, Message, Options, Socket, SocketType};
@@ -17,6 +16,8 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
 
 use crate::reply_destinations::ReplyToRequester;
+
+use crate::loopback::address;
 
 /// How long something is waited for before it is called hung.
 const HUNG: Duration = Duration::from_secs(30);
@@ -122,9 +123,7 @@ enum Responder {
 }
 
 async fn responder(kind: Responder, size: usize) -> (RunningApp, String, UnboundedReceiver<Seen>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
-    let address = format!("tcp://{}", listener.local_addr().expect("the port"));
-    drop(listener);
+    let address = address();
     let (seen, events) = mpsc::unbounded_channel();
     let state = Answers { seen, size };
     let app = RustStream::new(AppInfo::new("greeter", "0.1.0"))

@@ -18,6 +18,7 @@ mod header_values;
 mod in_process_zmq;
 mod integration_zmq;
 mod late_name;
+mod loopback;
 mod lost_copy;
 mod peer_leaves;
 mod peer_not_ready;

@@ -12,7 +12,6 @@
 use std::convert::Infallible;
 use std::fmt::{Debug, Write};
 use std::io;
-use std::net::TcpListener;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -30,6 +29,8 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::DefaultGuard;
 use tracing::{Dispatch, Event, Level, Metadata, Subscriber as LogSubscriber};
+
+use crate::loopback::address;
 
 /// How long a test waits for something that has to happen.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -229,12 +230,7 @@ async fn a_copy_delivered_before_the_stop_is_not_reported() {
 #[tokio::test]
 async fn a_copy_a_successor_on_the_address_receives_is_not_reported() {
     let (log, _capture) = Warnings::capture();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .expect("a free port")
-        .local_addr()
-        .expect("its address")
-        .port();
-    let address = format!("tcp://127.0.0.1:{port}");
+    let address = address();
     let (sender, mut seen) = mpsc::unbounded_channel();
     let running = queue_service(&address, Seen(sender, Duration::from_secs(2)), 1).await;
     assert_eq!(attempt(&mut seen).await, 0);

@@ -12,23 +12,15 @@
 // A test drives the app on its own task; the app's cold path carries no Send.
 #![allow(clippy::future_not_send)]
 
-use std::net::TcpListener;
-
 use ruststream::prelude::*;
 use ruststream::testing::TestApp;
 use ruststream_zeromq::{ZmqEndpoint, ZmqFanout, ZmqFanoutPublish, ZmqQueue, ZmqQueuePublish};
 use serde::{Deserialize, Serialize};
 
+use crate::loopback::address;
+
 /// Where the jobs arrive: an ephemeral loopback port, never reached by another scope.
 const LOOPBACK: &str = "tcp://127.0.0.1:0";
-
-/// A loopback address with a port the operating system just handed out and took back, so the
-/// fixed-port endpoint does not collide with another test.
-fn fixed_port() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
-    let port = listener.local_addr().expect("the port").port();
-    format!("tcp://127.0.0.1:{port}")
-}
 
 #[derive(Debug, Deserialize, PartialEq, Serialize, Outgoing)]
 struct Job {
@@ -81,7 +73,7 @@ async fn a_result_reaches_the_queue_mounted_after_its_publisher(tb: TestApp<()>)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_result_reaches_the_queue_mounted_after_its_publisher_in_process() {
-    let tb = TestApp::start(queue_app(&fixed_port()))
+    let tb = TestApp::start(queue_app(&address()))
         .await
         .expect("the app starts");
     a_result_reaches_the_queue_mounted_after_its_publisher(tb).await;
@@ -89,7 +81,7 @@ async fn a_result_reaches_the_queue_mounted_after_its_publisher_in_process() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_result_reaches_the_queue_mounted_after_its_publisher_live() {
-    let tb = TestApp::start_live(queue_app(&fixed_port()))
+    let tb = TestApp::start_live(queue_app(&address()))
         .await
         .expect("the app starts over loopback sockets");
     a_result_reaches_the_queue_mounted_after_its_publisher(tb).await;
@@ -136,7 +128,7 @@ async fn an_event_reaches_the_fanout_mounted_after_its_publishers(tb: TestApp<()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_event_reaches_the_fanout_mounted_after_its_publishers_in_process() {
-    let tb = TestApp::start(fanout_app(&fixed_port()))
+    let tb = TestApp::start(fanout_app(&address()))
         .await
         .expect("the app starts");
     an_event_reaches_the_fanout_mounted_after_its_publishers(tb).await;
@@ -144,7 +136,7 @@ async fn an_event_reaches_the_fanout_mounted_after_its_publishers_in_process() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_event_reaches_the_fanout_mounted_after_its_publishers_live() {
-    let tb = TestApp::start_live(fanout_app(&fixed_port()))
+    let tb = TestApp::start_live(fanout_app(&address()))
         .await
         .expect("the app starts over loopback sockets");
     an_event_reaches_the_fanout_mounted_after_its_publishers(tb).await;
