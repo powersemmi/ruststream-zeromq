@@ -18,6 +18,7 @@ A message that matches no subscription is dropped, and the publisher gets no err
 Nothing is stored.
 A subscription that attaches after a publisher has started misses what that publisher sent before it arrived.
 This is the slow joiner of ZeroMQ.
+A subscription whose connection breaks misses what is published until it is connected again, and the publisher gets no error.
 A publisher that reaches a subscription of its own service reads that subscription's filter before its first send, so inside one service nothing is lost to it.
 
 The policy is [`ZmqFanoutPublish`](api:ruststream_zeromq::fanout::ZmqFanoutPublish), offered as `Publish` by [`fanout::prelude`](api:ruststream_zeromq::fanout::prelude).

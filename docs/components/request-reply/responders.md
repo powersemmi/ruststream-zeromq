@@ -38,7 +38,11 @@ A requester that has fallen behind by more than its queue has to read about half
 With the default queue that takes more than 100 answers a second, and more still when they are small.
 A requester that keeps fewer than 1000 requests unanswered at once never fills its queue, however slowly it reads.
 
-A responder addresses no retry copies of its own, so every responder mount names where they go with [`.out_retry(Publish).to("..")`](../settlement/out-retry.md).
+A responder that needs no retry returns its outcome and leaves the request unanswered.
+The [requester](./index.md) has a timeout, so it asks again once its time runs out.
+A [retry](../settlement/retries.md) is a copy of the request that the service publishes, and `Publish` of `ZmqRpc` carries no copy and no dead letter: it routes to `zmq-reply:` addresses alone.
+A mount still fills the retry slot with [`.out_retry(..).to("..")`](../settlement/out-retry.md), because it does not start without one.
+[A responder that retries](#a-responder-that-retries) sends its copies to a queue.
 
 [Request and reply](../../guides/request-reply.md) builds a scoring responder this way.
 
@@ -73,6 +77,62 @@ The mount puts `ToRequester` on the reply position.
 <TabItem value="manual" label="Manual">
 
 ```rust reference="examples/manual/zmq_request_reply.rs#app"
+```
+
+</TabItem>
+</Tabs>
+
+## A responder that retries
+
+A responder retries through a queue of its own service.
+The mount names it with `.out_retry(copies).to("greeter.retry")`, where `copies` is a token of a [bound](../broker/endpoint/bind.md) [`ZmqQueue`](../broker/zmq-queue.md) and `greeter.retry` is a subscription on that queue.
+A second handler takes the copy there and answers through a token of the `ZmqRpc`, with `ToRequester`.
+The copy keeps the request's `reply-to` and `correlation-id`, so the requester matches the answer to its request.
+
+ZeroMQ acknowledges nothing, so a plain `retry()` makes a copy only under `max_attempts`, and `retry_after` makes one either way.
+The queue takes an [envelope](../wire/envelopes.md) that carries headers, as the default `Frames` does.
+A `NoOp` queue has no place for `reply-to` and `correlation-id`, so it refuses the copy, and the copy is lost.
+The envelope of the `ZmqRpc` may be either.
+A delayed copy waits in the memory of this service: a crash loses it, and the requester asks again.
+
+The delay and the work fit into the requester's timeout.
+A copy that comes later is still handled: the work is done although nobody waits for it.
+The requester has probably asked again by then, so the work may be done twice.
+The [`ZmqRequester`](api:ruststream_zeromq::ZmqRequester) of this crate closes a request's connection when its time runs out.
+The late answer is therefore refused with `ZmqError::Send`, "no route to peer", and logged as lost, whether the requester's service still runs or has gone.
+A peer that keeps its DEALER socket open after it gave up receives the late answer unasked.
+
+The greeter below answers the names it has loaded and gives any other back with a delay.
+An archived name takes longer to load than its requester waits.
+A bound endpoint is read by one subscription, so the copies take a queue apart from the one that feeds the requester.
+
+<Tabs groupId="api">
+<TabItem value="macros" label="Macros">
+
+```rust reference="examples/zmq_responder_retry.rs#handlers"
+```
+
+</TabItem>
+<TabItem value="manual" label="Manual">
+
+```rust reference="examples/manual/zmq_responder_retry.rs#handlers"
+```
+
+</TabItem>
+</Tabs>
+
+The mount sends the copies to the second queue and lets its handler answer through the responder.
+
+<Tabs groupId="api">
+<TabItem value="macros" label="Macros">
+
+```rust reference="examples/zmq_responder_retry.rs#app"
+```
+
+</TabItem>
+<TabItem value="manual" label="Manual">
+
+```rust reference="examples/manual/zmq_responder_retry.rs#app"
 ```
 
 </TabItem>

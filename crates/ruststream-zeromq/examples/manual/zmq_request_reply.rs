@@ -135,10 +135,10 @@ fn app() -> impl App {
     RustStream::new(AppInfo::new("greeter", "0.1.0"))
         .with_broker(rpc, |b| {
             // The answer goes to the peer that asked, so the `to` name is only the fallback.
-            // A responder addresses no retry copies, so the mount names where they go.
             b.include(subscriber("greeter", Greet).reply().to("reply").build())
                 .out_reply(ZmqRpcPublish)
                 .transform(ToRequester)
+                // A mount has to fill the retry slot. `ZmqRpcPublish` carries no copy: it answers only.
                 .out_retry(ZmqRpcPublish)
                 .to("greeter.retry")
         })

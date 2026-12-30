@@ -23,7 +23,8 @@ A mount that binds no retry slot is refused before the subscription opens, with 
 This holds for a mount that never asks for a retry too, because the runtime pairs the publisher either way.
 
 Every [`ZmqRpc`](../broker/zmq-rpc.md) responder names a destination too.
-A request has no address a copy could return to: answers travel to the identity of the peer that asked, and the [reply publisher](../request-reply/responders.md) refuses a plain name.
+A request has no address a copy could return to: answers travel to the identity of the peer that asked, and `Publish` of `ZmqRpc` refuses a plain name, so it carries no copy.
+A [responder that retries](../request-reply/responders.md#a-responder-that-retries) sends its copies to a queue of the service, through a token of that queue: `.out_retry(copies).to("greeter.retry")`.
 
 [Retries and dead letters](../../guides/retries.md) mounts both forms, a worker that binds and a worker that dials.
 

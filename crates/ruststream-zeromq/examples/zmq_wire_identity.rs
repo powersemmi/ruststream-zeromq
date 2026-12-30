@@ -38,6 +38,7 @@ fn service(endpoint: ZmqEndpoint) -> impl App {
         b.include(greet)
             .out_reply(Publish)
             .transform(ToRequester)
+            // A mount has to fill the retry slot. `Publish` carries no copy: it answers only.
             .out_retry(Publish)
             .to("greeter.retry")
     })
