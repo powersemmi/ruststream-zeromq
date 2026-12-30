@@ -31,7 +31,8 @@ The error says whether the request may have been carried out.
 - [`RequestError::NotSent`](api:ruststream::runtime::RequestError): no peer got the request, so repeating it is safe. A name nobody knows, a refused endpoint, no responder within the time and a shutdown before the sending end this way.
 - [`RequestError::TimedOut`](api:ruststream::runtime::RequestError) and [`RequestError::Failed`](api:ruststream::runtime::RequestError): the request may have been carried out, so repeating it may do the work twice.
 
-A shutdown ends a waiting request at once: before the sending as `NotSent`, after it as `Failed`.
+The broker's shutdown ends a waiting request at once: before the sending as `NotSent`, after it as `Failed`.
+A service shuts its brokers down after its handlers have finished, so a request inside a handler [holds the stop](../broker/shutdown.md) until it ends.
 A responder that restarts with a request in hand does not answer it, and the request waits out its time.
 Running out of time is logged with the address and the name.
 
