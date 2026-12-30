@@ -6,7 +6,6 @@
 //! transport, so these drive the connected forms over the loopback against a raw peer that is
 //! stopped and started again.
 
-use std::net::TcpListener;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,19 +13,13 @@ use omq_tokio::{Context, Message, Options, Socket, SocketType};
 use ruststream::{Broker, BytesMut, OutgoingMessage, Publisher, Take};
 use ruststream_zeromq::{ZmqEndpoint, ZmqFanout, ZmqQueue};
 
+use crate::loopback::{address, release};
+
 /// Long enough that a slow machine does not fail a message that is already on its way.
 const WAIT: Duration = Duration::from_secs(10);
 
 /// How many publishes a test makes before it gives up on the restarted peer.
 const ATTEMPTS: u32 = 20;
-
-/// A loopback address with a port the operating system just handed out and took back, so the
-/// peer can be started again on the same address.
-fn fixed_port() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
-    let port = listener.local_addr().expect("the port").port();
-    format!("tcp://127.0.0.1:{port}")
-}
 
 fn message(name: &'static str, payload: &'static [u8]) -> OutgoingMessage<'static, BytesMut> {
     OutgoingMessage::produced(name, BytesMut::from(payload))
@@ -72,7 +65,7 @@ async fn publish_until_received(
 /// A queue publisher that dials a sink reaches it again after the sink restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dialing_queue_publisher_reaches_a_restarted_sink() {
-    let address = fixed_port();
+    let address = address();
     let sink = peer(SocketType::Pull, &address).await;
     let connected = ZmqQueue::new(ZmqEndpoint::connect(address.clone()))
         .connect()
@@ -86,7 +79,7 @@ async fn a_dialing_queue_publisher_reaches_a_restarted_sink() {
         Some(&b"before"[..]),
     );
 
-    sink.close().await.expect("the sink closes");
+    release(sink).await;
     let sink = peer(SocketType::Pull, &address).await;
 
     assert_eq!(
@@ -101,7 +94,7 @@ async fn a_dialing_queue_publisher_reaches_a_restarted_sink() {
 /// A fan-out publisher that dials a subscriber reaches it again after the subscriber restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dialing_fanout_publisher_reaches_a_restarted_subscriber() {
-    let address = fixed_port();
+    let address = address();
     let subscriber = peer(SocketType::Sub, &address).await;
     let connected = ZmqFanout::new(ZmqEndpoint::connect(address.clone()))
         .connect()
@@ -115,7 +108,7 @@ async fn a_dialing_fanout_publisher_reaches_a_restarted_subscriber() {
         Some(&b"before"[..]),
     );
 
-    subscriber.close().await.expect("the subscriber closes");
+    release(subscriber).await;
     let subscriber = peer(SocketType::Sub, &address).await;
 
     assert_eq!(

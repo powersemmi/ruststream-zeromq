@@ -5,13 +5,14 @@
 //! and the first publish reaches it. The subject is the transport, so these pair the publish
 //! policies against the connected forms over the loopback and dial them with a raw peer.
 
-use std::net::TcpListener;
 use std::time::Duration;
 
 use bytes::Bytes;
 use omq_tokio::{Context, Message, Options, Socket, SocketType};
 use ruststream::{Broker, BytesMut, OutgoingMessage, PublishPolicy, Publisher, Take};
 use ruststream_zeromq::{ZmqEndpoint, ZmqFanout, ZmqFanoutPublish, ZmqQueue, ZmqQueuePublish};
+
+use crate::loopback::address;
 
 /// Long enough that a slow machine does not fail a message that is already on its way.
 const WAIT: Duration = Duration::from_secs(10);
@@ -22,13 +23,6 @@ const CONNECT: Duration = Duration::from_secs(5);
 
 /// How many publishes the fan-out test makes before it gives up on the subscriber.
 const ATTEMPTS: u32 = 20;
-
-/// A loopback address with a port the operating system just handed out and took back.
-fn fixed_port() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
-    let port = listener.local_addr().expect("the port").port();
-    format!("tcp://127.0.0.1:{port}")
-}
 
 fn message(name: &'static str, payload: &'static [u8]) -> OutgoingMessage<'static, BytesMut> {
     OutgoingMessage::produced(name, BytesMut::from(payload))
@@ -42,7 +36,7 @@ fn payload(frames: &Message) -> Option<Bytes> {
 /// receives the first job.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pull_peer_connects_to_a_binding_queue_publisher_before_its_first_publish() {
-    let address = fixed_port();
+    let address = address();
     let connected = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
         .connect()
         .await
@@ -91,7 +85,7 @@ async fn publish_until_received(
 /// receives what is announced once its filter has arrived.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sub_peer_connects_to_a_binding_fanout_publisher_before_its_first_publish() {
-    let address = fixed_port();
+    let address = address();
     let connected = ZmqFanout::new(ZmqEndpoint::bind(address.clone()))
         .connect()
         .await
@@ -123,7 +117,7 @@ async fn a_sub_peer_connects_to_a_binding_fanout_publisher_before_its_first_publ
 /// socket: the endpoint is one address, and a PULL peer that dials it takes from both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_publishers_paired_on_one_binding_queue_reach_the_peer_that_dials_it() {
-    let address = fixed_port();
+    let address = address();
     let connected = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
         .connect()
         .await

@@ -10,7 +10,6 @@
 
 #![cfg(feature = "testing")]
 
-use std::net::TcpListener;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -22,16 +21,10 @@ use ruststream::{
 };
 use ruststream_zeromq::{ConnectedZmqFanout, ConnectedZmqQueue, ZmqEndpoint, ZmqFanout, ZmqQueue};
 
+use crate::loopback::address;
+
 /// Long enough that a slow machine does not fail a delivery that is already on its way.
 const WAIT: Duration = Duration::from_secs(10);
-
-/// A loopback address with a port the operating system just handed out and took back, so a
-/// fixed-port endpoint does not collide with another test.
-fn fixed_port() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
-    let port = listener.local_addr().expect("the port").port();
-    format!("tcp://127.0.0.1:{port}")
-}
 
 async fn live(address: &str) -> ConnectedZmqQueue {
     ZmqQueue::new(ZmqEndpoint::bind(address))
@@ -90,8 +83,7 @@ async fn a_subscription_that_opens_after_a_publish_receives_what_follows_on_an_e
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subscription_that_opens_after_a_publish_receives_what_follows_on_a_fixed_port() {
-    a_subscription_that_opens_after_a_publish_receives_what_follows(live(&fixed_port()).await)
-        .await;
+    a_subscription_that_opens_after_a_publish_receives_what_follows(live(&address()).await).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -152,7 +144,7 @@ async fn a_fanout_subscription_that_opens_after_a_publish_receives_what_follows(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fanout_subscription_that_opens_after_a_publish_receives_what_follows_on_a_fixed_port() {
     a_fanout_subscription_that_opens_after_a_publish_receives_what_follows(
-        live_fanout(&fixed_port()).await,
+        live_fanout(&address()).await,
     )
     .await;
 }

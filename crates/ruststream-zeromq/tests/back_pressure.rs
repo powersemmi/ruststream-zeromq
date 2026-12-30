@@ -3,9 +3,8 @@
 //! The subject is the transport itself, so these run over real sockets on the loopback: a
 //! subscription is opened and left unpolled, and a publisher sends until a send stops completing.
 
-use std::net::TcpListener;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -15,6 +14,8 @@ use ruststream::{
 use ruststream_zeromq::{ZmqEndpoint, ZmqFanout, ZmqQueue};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+
+use crate::loopback::address;
 
 /// Bodies large enough that the kernel's socket buffers hold only a handful of them, so what
 /// stops the publisher is the subscription's bound and not megabytes of socket memory.
@@ -29,26 +30,6 @@ const STALL: Duration = Duration::from_secs(2);
 
 /// How long the drained subscription has to hand over its first delivery.
 const RECV_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A loopback address no other call answers. A port the system picks may be picked again before the
-/// test binds it, so the ports come from below the range the system picks from, each one once.
-fn address() -> String {
-    const FIRST: u32 = 20_000;
-    const PORTS: u32 = 12_000;
-    static TAKEN: AtomicU32 = AtomicU32::new(0);
-    // Two runs of the suite at one time have process numbers close together, and start this many
-    // ports apart for each number between them.
-    let start = std::process::id().wrapping_mul(128);
-    (0..PORTS)
-        .map(|_| {
-            let taken = TAKEN.fetch_add(1, Ordering::Relaxed);
-            FIRST + start.wrapping_add(taken) % PORTS
-        })
-        .map(|port| format!("127.0.0.1:{port}"))
-        .find(|at| TcpListener::bind(at).is_ok())
-        .map(|at| format!("tcp://{at}"))
-        .expect("a free loopback port")
-}
 
 /// Publishes until a send does not complete within [`STALL`], and returns how many completed.
 /// Reads `subscriber` on a task of its own, answering when the first delivery arrived.
