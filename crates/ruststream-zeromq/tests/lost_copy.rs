@@ -61,10 +61,10 @@ async fn defer_once(_job: &Job, ctx: &mut Context<'_, (), Seen>) -> HandlerOutco
 
 /// The warnings the framework and this crate logged, one line each with their fields.
 #[derive(Debug, Clone, Default)]
-struct Warnings(Arc<Mutex<Vec<String>>>);
+pub(crate) struct Warnings(Arc<Mutex<Vec<String>>>);
 
 impl Warnings {
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

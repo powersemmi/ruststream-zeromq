@@ -26,6 +26,7 @@ mod publish_handover;
 mod publisher_before_subscription;
 mod redelivery;
 mod reply_destinations;
+mod requester;
 mod settlement;
 mod stalled_requester;
 mod ui;
