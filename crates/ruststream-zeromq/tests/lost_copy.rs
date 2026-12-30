@@ -13,7 +13,7 @@ use std::convert::Infallible;
 use std::fmt::{Debug, Write};
 use std::io;
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -28,7 +28,8 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::{sleep, timeout};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Level, Metadata, Subscriber as LogSubscriber};
+use tracing::subscriber::DefaultGuard;
+use tracing::{Dispatch, Event, Level, Metadata, Subscriber as LogSubscriber};
 
 /// How long a test waits for something that has to happen.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -63,7 +64,20 @@ async fn defer_once(_job: &Job, ctx: &mut Context<'_, (), Seen>) -> HandlerOutco
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Warnings(Arc<Mutex<Vec<String>>>);
 
+/// A second subscriber, never the default of any thread. With one alone, `tracing` asks only the
+/// thread that first reaches a log line whether anyone listens: a test running beside this one
+/// answers no for the whole process, and the line is never captured.
+static BESIDE: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(Warnings::default()));
+
 impl Warnings {
+    /// Captures what this thread logs until the guard is dropped.
+    pub(crate) fn capture() -> (Self, DefaultGuard) {
+        LazyLock::force(&BESIDE);
+        let log = Self::default();
+        let capturing = tracing::subscriber::set_default(log.clone());
+        (log, capturing)
+    }
+
     pub(crate) fn lines(&self) -> Vec<String> {
         self.0
             .lock()
@@ -159,8 +173,7 @@ async fn fanout_service(address: &str, state: Seen, jobs: u64) -> RunningApp {
 
 /// Stops the service while it holds two deferred copies, and returns what was logged.
 async fn warnings_of_a_stop(start: impl AsyncFn(&str, Seen, u64) -> RunningApp) -> Vec<String> {
-    let log = Warnings::default();
-    let _capture = tracing::subscriber::set_default(log.clone());
+    let (log, _capture) = Warnings::capture();
     let (sender, mut seen) = mpsc::unbounded_channel();
     let running = start(
         "tcp://127.0.0.1:0",
@@ -196,8 +209,7 @@ async fn a_stop_that_loses_a_copy_to_a_bound_fan_out_says_so() {
 /// A copy that comes due while the service runs reaches its subscription, and nothing is logged.
 #[tokio::test]
 async fn a_copy_delivered_before_the_stop_is_not_reported() {
-    let log = Warnings::default();
-    let _capture = tracing::subscriber::set_default(log.clone());
+    let (log, _capture) = Warnings::capture();
     let (sender, mut seen) = mpsc::unbounded_channel();
     let running = queue_service(
         "tcp://127.0.0.1:0",
@@ -216,8 +228,7 @@ async fn a_copy_delivered_before_the_stop_is_not_reported() {
 /// Another process that takes the address while the stop waits receives the copy: a restart.
 #[tokio::test]
 async fn a_copy_a_successor_on_the_address_receives_is_not_reported() {
-    let log = Warnings::default();
-    let _capture = tracing::subscriber::set_default(log.clone());
+    let (log, _capture) = Warnings::capture();
     let port = TcpListener::bind("127.0.0.1:0")
         .expect("a free port")
         .local_addr()

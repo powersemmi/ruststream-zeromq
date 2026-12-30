@@ -360,8 +360,7 @@ async fn a_response_that_is_here_is_given_past_the_time_of_the_request() {
 async fn a_request_without_a_response_runs_out_of_time_and_says_so_once() {
     let (responder, mut subscriber, _publisher) = responder(LOOPBACK).await;
     let (_connected, asking) = requester(&responder.bound_address().expect("bound"), SHORT).await;
-    let log = Warnings::default();
-    let capture = tracing::subscriber::set_default(log.clone());
+    let (log, capture) = Warnings::capture();
     let pending = send(&asking, "echo", b"ask").await.expect("sent");
     let mut requests = pin!(subscriber.stream());
     let held = next(&mut requests).await;
@@ -381,8 +380,7 @@ async fn a_request_without_a_response_runs_out_of_time_and_says_so_once() {
 async fn a_request_not_sent_in_time_is_reported_as_not_sent() {
     let address = free_address();
     let (_connected, asking) = requester(&address, SHORT).await;
-    let log = Warnings::default();
-    let capture = tracing::subscriber::set_default(log.clone());
+    let (log, capture) = Warnings::capture();
 
     let outcome = send(&asking, "echo", b"ask").await.map(drop);
     drop(capture);
@@ -524,8 +522,7 @@ async fn in_process_a_response_that_is_here_is_given_after_the_time_and_the_shut
 async fn in_process_a_wait_begun_after_the_shutdown_and_the_time_fails() {
     let (connected, asking) = in_process().await;
     let mut subscriber = connected.subscribe("echo").await.expect("subscribes");
-    let log = Warnings::default();
-    let capture = tracing::subscriber::set_default(log.clone());
+    let (log, capture) = Warnings::capture();
     let pending = send(&asking, "echo", b"ask").await.expect("sent");
     let mut requests = pin!(subscriber.stream());
     let held = next(&mut requests).await;
