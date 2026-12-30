@@ -8,8 +8,10 @@
 
 use ruststream::asyncapi::build_spec;
 use ruststream::prelude::*;
+use ruststream_zeromq::envelope::NoOp;
 use ruststream_zeromq::{
     ZmqEndpoint, ZmqFanout, ZmqFanoutPublish, ZmqQueue, ZmqQueuePublish, ZmqRpc, ZmqRpcPublish,
+    ZmqRpcRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,6 +39,34 @@ async fn watch(job: &Job) -> Done {
 #[subscriber("greeter", reply("reply"))]
 async fn greet(job: &Job) -> Done {
     Done { id: job.id }
+}
+
+#[derive(Serialize, Outgoing)]
+#[outgoing(name = "score", response = Score)]
+struct Ask {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct Score {
+    value: u64,
+}
+
+#[derive(OutSlot)]
+#[publishes(Ask)]
+struct Model;
+
+#[subscriber("jobs")]
+async fn rate(job: &Job, Out(model): Out<impl Requester, Model>) -> HandlerOutcome {
+    match model
+        .message(&Ask { id: job.id })
+        .request()
+        .response()
+        .await
+    {
+        Ok(score) if score.value > 0 => HandlerOutcome::ack(),
+        _ => HandlerOutcome::drop(),
+    }
 }
 
 fn document(app: &RustStream) -> Value {
@@ -165,6 +195,48 @@ fn a_responder_channel_reports_no_name_frame() {
         binding.get("nameFrame").is_none(),
         "the responder claims an address a peer cannot send to: {binding:#}",
     );
+}
+
+/// A request says which socket pair it travels over, the envelope it is written in, the policy's own
+/// where it names one, and where the responder reads the address of the response.
+#[test]
+fn a_request_reports_its_socket_pair_its_envelope_and_the_response_address() {
+    let rpc = || ZmqRpc::new(ZmqEndpoint::connect("tcp://model:5557")).bindable();
+    let worker = || ZmqQueue::new(ZmqEndpoint::bind("tcp://0.0.0.0:5555"));
+    let (plain, bare) = (rpc(), rpc());
+    let to_plain = plain.bind(ZmqRpcRequest::default());
+    let to_bare = bare.bind(ZmqRpcRequest::default().envelope(NoOp));
+    let service = || RustStream::new(AppInfo::new("worker", "0.1.0"));
+    let apps = [
+        (
+            service()
+                .with_broker(worker(), |b| b.include(rate).out(Model, to_plain))
+                .register_broker(plain),
+            "frames",
+        ),
+        (
+            service()
+                .with_broker(worker(), |b| b.include(rate).out(Model, to_bare))
+                .register_broker(bare),
+            "none",
+        ),
+    ];
+
+    for (app, envelope) in apps {
+        let document = document(&app);
+        let score = &document["channels"]["score"]["bindings"]["x-ruststream-zeromq"];
+        assert_eq!(score["socketPair"], "DEALER/ROUTER", "{document:#}");
+        let ask = &document["components"]["messages"]["Ask"]["bindings"];
+        assert_eq!(
+            ask["x-ruststream-zeromq"]["envelope"]["name"], envelope,
+            "{document:#}"
+        );
+        assert_eq!(
+            document["operations"]["send_jobs_score"]["reply"]["address"]["location"],
+            "$message.header#/reply-to",
+            "{document:#}"
+        );
+    }
 }
 
 /// An `ipc` endpoint names a filesystem path rather than an authority, and the binding keeps it
