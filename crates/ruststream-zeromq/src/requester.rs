@@ -31,6 +31,10 @@ use crate::rpc::{ConnectedZmqRpc, ZmqRpcPublisher, answers, stamped};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How many messages a wait reads before it looks at the time and the broker: a responder that keeps
+/// sending answers to other requests would otherwise hold it for as long as it sends.
+const READ_FIRST: usize = 128;
+
 const NOT_SENT: &str = "the request was not sent in time";
 const NO_RESPONSE: &str = "no response to the request came in time";
 
@@ -50,7 +54,7 @@ const NO_RESPONSE: &str = "no response to the request came in time";
 /// use std::time::Duration;
 ///
 /// use ruststream::runtime::RequestError;
-/// use ruststream_zeromq::rpc::prelude::*;
+/// use ruststream_zeromq::prelude::*;
 /// use serde::{Deserialize, Serialize};
 ///
 /// #[derive(Deserialize)]
@@ -86,15 +90,14 @@ const NO_RESPONSE: &str = "no response to the request came in time";
 ///
 /// #[ruststream::app]
 /// fn app() -> impl App {
-///     RustStream::new(AppInfo::new("worker", "0.1.0")).with_broker(
-///         ZmqRpc::new(ZmqEndpoint::connect("tcp://model:5557")),
-///         |b| {
-///             b.include(work)
-///                 .out(Model, Request::default().timeout(Duration::from_secs(2)))
-///                 .out_retry(Publish)
-///                 .to("jobs.retry")
-///         },
-///     )
+///     let model = ZmqRpc::new(ZmqEndpoint::connect("tcp://model:5557")).bindable();
+///     let ask = model.bind(ZmqRpcRequest::default().timeout(Duration::from_secs(2)));
+///     // The jobs come from a queue: a retry copy goes back to it, and `ZmqRpc` has no place for one.
+///     RustStream::new(AppInfo::new("worker", "0.1.0"))
+///         .with_broker(ZmqQueue::new(ZmqEndpoint::bind("tcp://0.0.0.0:5555")), |b| {
+///             b.include(work).max_attempts(nonzero!(3u32)).out(Model, ask)
+///         })
+///         .register_broker(model)
 /// }
 /// ```
 ///
@@ -420,8 +423,12 @@ where
     type Error = ZmqError;
 
     async fn wait(mut self) -> Result<Self::Response, NoResponse<Self::Error>> {
-        // What is here already is given, whatever has happened to the time or the broker.
-        while let Some(received) = self.awaited.arrived() {
+        // A response that is here is given, whatever has happened to the time or the broker, unless
+        // more than `READ_FIRST` other answers are in front of it.
+        for _ in 0..READ_FIRST {
+            let Some(received) = self.awaited.arrived() else {
+                break;
+            };
             if let Some(response) = self.read(received) {
                 return response.map_err(NoResponse::Failed);
             }
@@ -527,12 +534,18 @@ impl<Env: Envelope> ZmqRpcPublisher<Env> {
         let name = name.to_owned();
         let closing = lifecycle.closing();
 
+        let address = lifecycle.send_target().address().to_owned();
+
         #[cfg(feature = "testing")]
         if let Some(bus) = lifecycle.in_process_bus() {
+            // As over sockets, a request whose time is over is not handed over.
+            if limit.passed() {
+                limit.report(NOT_SENT, &address, &name);
+                return Err(ZmqError::RequestTimeout);
+            }
             let local = lifecycle.local_listener().is_some();
             let awaited =
                 Awaited::InProcess(Dealer::request(bus, &envelope, local, (&name, request)));
-            let address = lifecycle.send_target().address().to_owned();
             return Ok(ZmqPendingResponse {
                 awaited,
                 envelope,
@@ -544,7 +557,6 @@ impl<Env: Envelope> ZmqRpcPublisher<Env> {
             });
         }
 
-        let address = lifecycle.send_target().address().to_owned();
         // One DEALER per request: the ROUTER gives each an identity of its own, so the response
         // routes to this request alone.
         let dealer = lifecycle.socket(SocketType::Dealer, DEFAULT_READ_AHEAD);
