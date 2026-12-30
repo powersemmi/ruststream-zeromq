@@ -2,13 +2,12 @@
 //!
 //! The responder subscribes on a ROUTER socket: each request arrives with a `reply-to` header
 //! addressing the requesting peer, and the publisher routes the answer back through the same
-//! ROUTER. The requester uses the [`RequestReply`] capability: one DEALER per request, matched by
-//! the `correlation-id` header.
+//! ROUTER. The requester is a [`Requester`](ruststream::Requester): one DEALER per request, handed
+//! over to a connected responder and matched by the `correlation-id` header.
 //!
 //! - [ZmqRpc][rpc]: [`ZmqRpc`], connected into [`ConnectedZmqRpc`], on either side of its
 //!   endpoint.
-//! - [Request-reply][request-reply]: [`ZmqRpcPublisher`] issues requests through
-//!   [`RequestReply`].
+//! - [Request-reply][request-reply]: [`Request`] pairs a [`ZmqRequester`](crate::ZmqRequester).
 //! - [Responders][responders]: [`ZmqRpcSubscriber`], answered at each request's `reply-to`
 //!   address through [`ZmqRpcPublish`], offered as [`Publish`] by [`prelude`].
 //!
@@ -18,15 +17,18 @@
 
 /// The publish policy of this form, under the name a mount site writes.
 ///
-/// There is no separate request-side policy to name: both directions of the exchange run on one
-/// [`ZmqRpcPublisher`], which routes replies through the responder's ROUTER and issues requests
-/// over its own DEALER.
+/// It answers requests: [`ZmqRpcPublisher`] routes replies through the responder's ROUTER. Requests
+/// are sent through [`Request`].
 pub use self::ZmqRpcPublish as Publish;
+
+/// The request policy of this form, under the name a mount site writes.
+pub use crate::requester::ZmqRpcRequest as Request;
 
 /// The imports a routes file on the DEALER/ROUTER exchange writes, in one glob.
 ///
 /// The framework's prelude, the shared [`ZmqEndpoint`], the broker [`ZmqRpc`], its publish
-/// policy as [`Publish`], and the [`RequestReply`] capability.
+/// policy as [`Publish`], the request policy as [`Request`], and the deprecated `RequestReply`
+/// capability.
 ///
 /// # Examples
 ///
@@ -105,7 +107,7 @@ pub mod prelude {
     // `Publish` is the mount-site vocabulary, and it is why this glob belongs in a routes file
     // rather than a handler one: a handler imports the framework prelude alone and bounds its
     // injected publisher with a broker capability trait, so the two names never meet.
-    pub use super::{Publish, ZmqRpc};
+    pub use super::{Publish, Request, ZmqRpc};
 }
 
 use std::fmt;
@@ -126,23 +128,22 @@ use ruststream::asyncapi::Bindings;
 use ruststream::RequestReply;
 use ruststream::{
     Broker, BytesMut, ConnectedBroker, DefaultPublish, DescribeServer, FromFramework,
-    IncomingMessage, NamedCopies, OutgoingMessage, PairError, PublishMessageError, PublishOutcome,
-    PublishPolicy, Publisher, ServerSpec, Str, Subscribe, Subscriber, Take,
+    IncomingMessage, NamedCopies, NoResponse, OutgoingMessage, PairError, PendingResponse,
+    PublishMessageError, PublishOutcome, PublishPolicy, Publisher, ServerSpec, Str, Subscribe,
+    Subscriber, Take,
 };
 use tokio::sync::OnceCell;
 
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
 use crate::common::{
-    DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Read, SharedLifecycle, Waits, WireSubscriber,
-    send,
+    DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Read, SharedLifecycle, WireSubscriber,
 };
-use crate::dial;
 use crate::endpoint::{Endpoint, EndpointRole, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frame, Frames, Pattern};
 use crate::error::ZmqError;
 #[cfg(feature = "testing")]
-use crate::in_process::{self, Bus};
+use crate::in_process::Bus;
 use crate::message::{ZmqMessage, ZmqRequest};
 use crate::stalled::Stalled;
 
@@ -604,6 +605,11 @@ impl<Env: Envelope> ConnectedZmqRpc<Env> {
         self.shared.lifecycle.bound_address()
     }
 
+    /// A publisher writing through `envelope` rather than through the broker's own.
+    pub(crate) fn publisher_through<Other>(&self, envelope: Other) -> ZmqRpcPublisher<Other> {
+        ZmqRpcPublisher::new(&self.cell, envelope)
+    }
+
     /// A publisher from the connected form.
     #[must_use]
     pub fn publisher(&self) -> ZmqRpcPublisher<Env> {
@@ -892,6 +898,15 @@ impl<Env> ZmqRpcPublisher<Env> {
         }
     }
 
+    /// The lifecycle of the connected broker, or the refusal of one that is not.
+    pub(crate) fn lifecycle(&self) -> Result<&Lifecycle, ZmqError> {
+        Ok(&self.shared()?.lifecycle)
+    }
+
+    pub(crate) const fn envelope(&self) -> &Env {
+        &self.envelope
+    }
+
     fn shared(&self) -> Result<&RpcShared, ZmqError> {
         let shared = self.cell.get().ok_or(ZmqError::NotConnected)?;
         shared.lifecycle.ensure_open()?;
@@ -1025,55 +1040,17 @@ impl<Env: Envelope> RequestReply for ZmqRpcPublisher<Env> {
         msg: OutgoingMessage<'_, BytesMut>,
         timeout: Duration,
     ) -> Result<Self::Reply, Self::Error> {
-        let shared = self.shared()?;
-        #[cfg(feature = "testing")]
-        if let Some(bus) = shared.lifecycle.in_process_bus() {
-            return request_in_process(&self.envelope, bus, &shared.lifecycle, msg, timeout).await;
-        }
-        let address = shared.lifecycle.send_target().address().to_owned();
-
-        // One DEALER per request: simple and correct; a shared correlated link is a later
-        // optimisation. The ROUTER gives each DEALER an identity of its own, so replies route to
-        // this request alone.
-        let dealer = shared
-            .lifecycle
-            .socket(SocketType::Dealer, DEFAULT_READ_AHEAD);
-        let (name, request, correlation) = stamped(&self.envelope, msg)?;
-        // The lookup of the peer's name is inside the limit, as the wait for the peer is.
-        let closing = shared.lifecycle.closing();
-        let exchange = async {
-            dial::caller(&dealer, &address, None, closing)
-                .await
-                .map_err(|undialed| undialed.into_publish_error(&address, timeout))?;
-            send(&dealer, Waits::ForRoom, name, request).await?;
-            loop {
-                let reply = dealer
-                    .recv()
-                    .await
-                    .map_err(|e| ZmqError::Receive(e.to_string()))?;
-                let reply = envelope::read(&self.envelope, Pattern::DealerRouter, reply)?;
-                if answers(&reply, correlation.as_deref()) {
-                    return Ok(reply);
-                }
-            }
-        };
-        tokio::select! {
-            // A reply that is here is given, whatever else has happened by now.
-            biased;
-            outcome = tokio::time::timeout(timeout, exchange) => {
-                outcome.unwrap_or(Err(ZmqError::RequestTimeout))
-            }
-            () = dial::shutdown(shared.lifecycle.closing()) => Err(ZmqError::NotConnected),
-        }
+        let pending = self.start_request(msg, timeout).await?;
+        pending.wait().await.map_err(|unanswered| match unanswered {
+            NoResponse::Failed(error) => error,
+            _ => ZmqError::RequestTimeout,
+        })
     }
 }
 
-/// A request over the in-process transport, framed and correlated the way the DEALER does it: it
-/// reaches the responder this service binds, when the DEALER would dial one, and a peer outside
-/// this service otherwise.
 /// Frames a request through `envelope`, stamped with a `correlation-id` where the envelope
 /// carries headers: the caller's own when it set one, since an upper layer may match on it too.
-fn stamped<'a, Env: Envelope>(
+pub(crate) fn stamped<'a, Env: Envelope>(
     envelope: &Env,
     msg: OutgoingMessage<'a, BytesMut>,
 ) -> Result<(&'a str, Message, Option<String>), ZmqError> {
@@ -1100,28 +1077,6 @@ fn stamped<'a, Env: Envelope>(
 /// without headers carries none, and its DEALER is its own, so the first answer on it is the one.
 pub(crate) fn answers<Env: Envelope>(reply: &ZmqMessage<Env>, correlation: Option<&str>) -> bool {
     correlation.is_none_or(|correlation| reply.headers().correlation_id() == Some(correlation))
-}
-
-#[cfg(feature = "testing")]
-async fn request_in_process<Env: Envelope>(
-    envelope: &Env,
-    bus: &Bus,
-    lifecycle: &Lifecycle,
-    msg: OutgoingMessage<'_, BytesMut>,
-    timeout: Duration,
-) -> Result<ZmqMessage<Env>, ZmqError> {
-    let (name, request, correlation) = stamped(envelope, msg)?;
-    let local = lifecycle.local_listener().is_some();
-    in_process::request(
-        envelope,
-        bus,
-        local,
-        (name, request),
-        correlation.as_deref(),
-        timeout,
-        lifecycle.closing(),
-    )
-    .await
 }
 
 /// A peer identity no other peer of this process carries, standing in for the random identity a

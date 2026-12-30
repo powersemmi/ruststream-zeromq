@@ -16,7 +16,6 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
 
 use bytes::Bytes;
 use omq_tokio::Message as WireMessage;
@@ -28,10 +27,9 @@ use ruststream::codec::JsonCodec;
 use ruststream::codec::MsgpackCodec;
 use ruststream::testing::{Coordinator, InProcess, TestableBroker};
 use ruststream::{OutgoingMessage, RawMessage};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 
 use crate::common::Lifecycle;
-use crate::dial;
 use crate::endpoint::{Bind, Connect, EndpointRole, Side};
 #[cfg(any(feature = "json", feature = "cbor", feature = "msgpack"))]
 use crate::envelope::Framed;
@@ -40,7 +38,7 @@ use crate::error::ZmqError;
 use crate::fanout::{ConnectedZmqFanout, ZmqFanout};
 use crate::message::{ZmqMessage, ZmqRequest};
 use crate::queue::{ConnectedZmqQueue, ZmqQueue};
-use crate::rpc::{ConnectedZmqRpc, REPLY_PREFIX, ZmqRpc, answers, peer_identity};
+use crate::rpc::{ConnectedZmqRpc, REPLY_PREFIX, ZmqRpc, peer_identity};
 
 /// The channel a subscription reads its deliveries from, the same one a socket driver feeds.
 pub(crate) type Deliveries<Message> = mpsc::UnboundedReceiver<Result<Message, ZmqError>>;
@@ -591,66 +589,58 @@ register_envelope!(Framed<CborCodec>);
 #[cfg(feature = "msgpack")]
 register_envelope!(Framed<MsgpackCodec>);
 
-/// A request of this service over the in-process transport: the request leaves the way the
-/// DEALER sends it, reaches the responder this service binds when there is one, and waits for
-/// the answer that echoes its correlation id.
-pub(crate) async fn request<Env: Envelope>(
-    envelope: &Env,
-    bus: &Bus,
-    local: bool,
-    (name, frames): (&str, WireMessage),
-    correlation: Option<&str>,
-    timeout: Duration,
-    closing: watch::Receiver<bool>,
-) -> Result<ZmqMessage<Env>, ZmqError> {
-    let identity = peer_identity();
-    let mut inbox = bus.open_inbox(identity.clone());
-    // Disconnects the DEALER however the request ends, a caller dropping it included.
-    let _connected = Connected {
-        bus,
-        identity: &identity,
-    };
-    let pick = if local { Pick::All } else { Pick::Nobody };
-    let _ = bus.send(
-        (envelope, Pattern::DealerRouter),
-        name,
-        frames,
-        Some(&identity),
-        pick,
-    );
-    let exchange = async {
-        while let Some(reply) = inbox.recv().await {
-            let reply = envelope::read(envelope, Pattern::DealerRouter, reply)?;
-            if answers(&reply, correlation) {
-                return Ok(reply);
-            }
+/// A DEALER of this service connected for one request, disconnected when it goes.
+pub(crate) struct Dealer {
+    bus: Arc<Bus>,
+    identity: Bytes,
+    inbox: mpsc::UnboundedReceiver<WireMessage>,
+}
+
+impl Dealer {
+    /// Sends a request the way the DEALER does: it reaches the responder this service binds when
+    /// `local`, and a peer outside this service otherwise.
+    pub(crate) fn request<Env: Envelope>(
+        bus: &Arc<Bus>,
+        envelope: &Env,
+        local: bool,
+        (name, frames): (&str, WireMessage),
+    ) -> Self {
+        let identity = peer_identity();
+        let inbox = bus.open_inbox(identity.clone());
+        let pick = if local { Pick::All } else { Pick::Nobody };
+        let _ = bus.send(
+            (envelope, Pattern::DealerRouter),
+            name,
+            frames,
+            Some(&identity),
+            pick,
+        );
+        Self {
+            bus: Arc::clone(bus),
+            identity,
+            inbox,
         }
-        Err(ZmqError::RequestTimeout)
-    };
-    tokio::select! {
-        biased;
-        outcome = tokio::time::timeout(timeout, exchange) => {
-            outcome.unwrap_or(Err(ZmqError::RequestTimeout))
-        }
-        () = dial::shutdown(closing) => Err(ZmqError::NotConnected),
+    }
+
+    /// An answer that is here already.
+    pub(crate) fn arrived(&mut self) -> Option<WireMessage> {
+        self.inbox.try_recv().ok()
+    }
+
+    /// The next answer, or `None` where no more can come.
+    pub(crate) async fn next(&mut self) -> Option<WireMessage> {
+        self.inbox.recv().await
     }
 }
 
-/// A DEALER of this service connected at `identity` for one request.
-struct Connected<'a> {
-    bus: &'a Bus,
-    identity: &'a Bytes,
-}
-
-impl Drop for Connected<'_> {
+impl Drop for Dealer {
     fn drop(&mut self) {
-        self.bus.close_inbox(self.identity);
+        self.bus.close_inbox(&self.identity);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use futures::FutureExt;
     use ruststream::HeaderMap;
 
     use super::*;
@@ -673,9 +663,9 @@ mod tests {
         assert_eq!(bus.peers(), 0);
     }
 
-    #[tokio::test]
-    async fn a_request_dropped_while_it_waits_leaves_no_peer() {
-        let bus = Bus::default();
+    #[test]
+    fn a_dropped_request_leaves_no_peer() {
+        let bus = Arc::new(Bus::default());
         let frames = envelope::write(
             &Frames,
             Pattern::DealerRouter,
@@ -684,18 +674,9 @@ mod tests {
             ("orders", &HeaderMap::new(), Bytes::from_static(b"x")),
         )
         .expect("frames");
-        let (_open, closing) = watch::channel(false);
-        let pending = request(
-            &Frames,
-            &bus,
-            false,
-            ("orders", frames),
-            Some("c-1"),
-            Duration::from_mins(1),
-            closing,
-        )
-        .now_or_never();
-        assert!(pending.is_none(), "the request was still waiting");
+        let dealer = Dealer::request(&bus, &Frames, false, ("orders", frames));
+        assert_eq!(bus.peers(), 1);
+        drop(dealer);
         assert_eq!(bus.peers(), 0);
     }
 }

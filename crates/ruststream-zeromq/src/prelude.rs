@@ -57,8 +57,8 @@ pub use crate::endpoint::ZmqEndpoint;
 // one bare name in a single glob, and a routes file that mounts two of them is exactly the file
 // that needs to tell them apart.
 pub use crate::{
-    ZmqFanout, ZmqFanoutPublish, ZmqQueue, ZmqQueuePublish, ZmqRpc, ZmqRpcPublish, fanout, queue,
-    rpc,
+    ZmqFanout, ZmqFanoutPublish, ZmqQueue, ZmqQueuePublish, ZmqRpc, ZmqRpcPublish, ZmqRpcRequest,
+    fanout, queue, rpc,
 };
 
 #[cfg(test)]
