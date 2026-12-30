@@ -1,7 +1,6 @@
 //! A publish of a binding side that waits for room: what ends it, and what does not.
 
 use std::convert::Infallible;
-use std::net::TcpListener;
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
@@ -15,17 +14,13 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
+use crate::loopback::{address, release};
+
 /// How long something is waited for before it is called hung.
 const HUNG: Duration = Duration::from_secs(30);
 /// How long a publisher makes no progress before it is taken to be waiting for room.
 const STALLED: Duration = Duration::from_secs(2);
 const BODY: usize = 64 * 1024;
-
-fn fixed_port() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
-    let port = listener.local_addr().expect("the port").port();
-    format!("tcp://127.0.0.1:{port}")
-}
 
 /// A raw consumer that dials `address` and reads only when the test does.
 async fn consumer(kind: SocketType, address: &str) -> Socket {
@@ -116,7 +111,7 @@ async fn copies(peer: &Socket, wanted: u64, last: u64) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_waiting_publish_fails_when_the_last_peer_has_been_gone_for_the_window() {
-    let address = fixed_port();
+    let address = address();
     let queue = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
         .connect()
         .await
@@ -159,7 +154,7 @@ async fn a_waiting_publish_fails_when_the_last_peer_has_been_gone_for_the_window
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_that_comes_within_the_window_takes_the_waiting_message() {
-    let address = fixed_port();
+    let address = address();
     let queue = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
         .connect()
         .await
@@ -168,7 +163,7 @@ async fn a_peer_that_comes_within_the_window_takes_the_waiting_message() {
     let (mut progress, task) = flood(queue.publisher());
     let waiting = stalled(&mut progress).await;
 
-    peer.close().await.expect("the peer leaves");
+    release(peer).await;
     sleep(Duration::from_secs(3)).await;
     let next = consumer(SocketType::Pull, &address).await;
 
@@ -184,7 +179,7 @@ async fn a_peer_that_comes_within_the_window_takes_the_waiting_message() {
 /// Back-pressure: a peer that is connected holds the publish as long as it needs, past the window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connected_peer_that_does_not_read_holds_the_publish_past_the_window() {
-    let address = fixed_port();
+    let address = address();
     let queue = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
         .connect()
         .await
@@ -203,7 +198,7 @@ async fn a_connected_peer_that_does_not_read_holds_the_publish_past_the_window()
 /// One of two peers leaving is not the last one leaving.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_waits_on_while_another_peer_is_connected() {
-    let address = fixed_port();
+    let address = address();
     let queue = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
         .connect()
         .await
@@ -239,7 +234,7 @@ async fn a_publish_waits_on_while_another_peer_is_connected() {
 /// A publish dropped while it waits has sent nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_dropped_while_it_waits_sends_nothing() {
-    let address = fixed_port();
+    let address = address();
     let queue = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
         .connect()
         .await
@@ -272,7 +267,7 @@ async fn a_publish_dropped_while_it_waits_sends_nothing() {
 /// A fan-out with no subscriber left drops what is published to it, a waiting publish included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_waiting_fanout_publish_ends_when_the_last_subscriber_leaves() {
-    let address = fixed_port();
+    let address = address();
     let fanout = ZmqFanout::new(ZmqEndpoint::bind(address.clone()))
         .connect()
         .await
@@ -333,8 +328,8 @@ async fn forward(
 /// no `shutdown_timeout`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_service_stops_after_the_peer_its_handler_waited_on_has_left() {
-    let input = fixed_port();
-    let output = fixed_port();
+    let input = address();
+    let output = address();
     let sink = ZmqQueue::new(ZmqEndpoint::bind(output.clone())).bindable();
     let publish = sink.bind(ZmqQueuePublish);
     let (seen, mut progress) = mpsc::unbounded_channel();

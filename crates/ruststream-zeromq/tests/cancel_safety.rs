@@ -20,6 +20,8 @@ use ruststream_zeromq::fanout::ZmqFanoutPublisher;
 use ruststream_zeromq::{ZmqEndpoint, ZmqFanout, ZmqQueue};
 use tokio::sync::mpsc;
 
+use crate::loopback::address;
+
 /// A guard against a hang, never a synchronization point: every wait below ends on an event.
 const GUARD: Duration = Duration::from_secs(30);
 
@@ -195,12 +197,7 @@ fn connections(events: &mut MonitorStream) -> String {
 /// receives only the message published after it.
 #[tokio::test]
 async fn a_publish_dropped_after_its_subscription_closed_sends_nothing() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a free port")
-        .local_addr()
-        .expect("its address")
-        .port();
-    let queue = ZmqQueue::new(ZmqEndpoint::bind(format!("tcp://127.0.0.1:{port}")))
+    let queue = ZmqQueue::new(ZmqEndpoint::bind(address()))
         .connect()
         .await
         .expect("the queue connects");
@@ -341,12 +338,7 @@ async fn a_dropped_fanout_publish_reaches_nobody(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_publish_of_a_binding_fanout_sends_nothing() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a free port")
-        .local_addr()
-        .expect("its address")
-        .port();
-    let address = format!("tcp://127.0.0.1:{port}");
+    let address = address();
     let connected = ZmqFanout::new(ZmqEndpoint::bind(address.clone()))
         .connect()
         .await

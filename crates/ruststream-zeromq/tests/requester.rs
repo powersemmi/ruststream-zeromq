@@ -29,6 +29,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::lost_copy::Warnings;
 
+use crate::loopback::address;
+
 /// A guard against a hang, never a synchronisation point.
 const GUARD: Duration = Duration::from_secs(10);
 
@@ -57,16 +59,6 @@ struct Answer {
 #[derive(OutSlot)]
 #[publishes(Ask)]
 struct Model;
-
-/// An address with nobody at it: a port the system gave out and took back.
-fn free_address() -> String {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .expect("a free port")
-        .local_addr()
-        .expect("its address")
-        .port();
-    format!("tcp://127.0.0.1:{port}")
-}
 
 async fn connect<Role: EndpointRole>(endpoint: ZmqEndpoint<Role>) -> ConnectedZmqRpc {
     ZmqRpc::new(endpoint).connect().await.expect("connects")
@@ -142,7 +134,7 @@ async fn assert_nothing_was_left_for(address: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nobody_listening_is_not_sent_and_never_runs() {
-    let address = free_address();
+    let address = address();
     let (_connected, asking) = requester(&address, SHORT).await;
 
     let asked = asking.message(&Ask { n: 1 }).to("echo").request().await;
@@ -176,7 +168,7 @@ async fn a_name_nobody_knows_is_not_sent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_responder_that_comes_up_within_the_time_answers() {
-    let address = free_address();
+    let address = address();
     let (_connected, asking) = requester(&address, GUARD).await;
     let asked = tokio::spawn(async move {
         asking
@@ -378,7 +370,7 @@ async fn a_request_without_a_response_runs_out_of_time_and_says_so_once() {
 
 #[tokio::test]
 async fn a_request_not_sent_in_time_is_reported_as_not_sent() {
-    let address = free_address();
+    let address = address();
     let (_connected, asking) = requester(&address, SHORT).await;
     let (log, capture) = Warnings::capture();
 
@@ -707,7 +699,7 @@ async fn both_without_a_responder(address: &str) -> [ConnectedZmqRpc; 2] {
 /// either transport.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bound_endpoint_without_a_responder_is_not_sent_on_either_transport() {
-    for address in [LOOPBACK.to_owned(), free_address()] {
+    for address in [LOOPBACK.to_owned(), address()] {
         for connected in both_without_a_responder(&address).await {
             let asking = Request::default()
                 .timeout(SHORT)
@@ -727,11 +719,7 @@ async fn a_bound_endpoint_without_a_responder_is_not_sent_on_either_transport() 
 /// chooses, is not sent even where a responder opens within the time, on either transport.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_endpoint_nobody_can_dial_is_not_sent_on_either_transport() {
-    let port = free_address()
-        .rsplit(':')
-        .next()
-        .expect("a port")
-        .to_owned();
+    let port = address().rsplit(':').next().expect("a port").to_owned();
     for (address, refused) in [
         (format!("tcp://*:{port}"), true),
         ("tcp://127.0.0.1:*".to_owned(), false),
@@ -765,7 +753,7 @@ async fn an_endpoint_nobody_can_dial_is_not_sent_on_either_transport() {
 /// The request waits for a responder of its own service that opens within the time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_responder_that_opens_within_the_time_is_reached_on_either_transport() {
-    for connected in both_without_a_responder(&free_address()).await {
+    for connected in both_without_a_responder(&address()).await {
         let asking = Request::default()
             .timeout(GUARD)
             .pair(&connected)
@@ -907,7 +895,7 @@ async fn asked_through<Read: Envelope, Write: Envelope, Asking: Envelope>(
     write: Write,
     asking: Asking,
 ) -> Result<Answer, RequestError<ZmqError>> {
-    let address = free_address();
+    let address = address();
     let running = responding(&address, read, write)
         .start()
         .await
@@ -950,7 +938,7 @@ async fn the_ready_transform_answers_a_requester() {
 async fn a_policy_asks_through_an_envelope_of_its_own() {
     let wait = Duration::from_secs(5);
     let framed = Framed::<JsonCodec>::default();
-    let address = free_address();
+    let address = address();
     let running = responding(&address, framed, framed)
         .start()
         .await

@@ -7,7 +7,6 @@
 #![allow(clippy::future_not_send)]
 
 use std::convert::Infallible;
-use std::net::TcpListener;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -24,19 +23,13 @@ use tokio::time::sleep;
 
 use crate::reply_destinations::ReplyToRequester;
 
+use crate::loopback::address;
+
 /// Long enough that a slow machine does not fail a delivery that is already on its way.
 const WAIT: Duration = Duration::from_secs(10);
 
 /// How many publishes a test makes before it gives up on a peer that is starting again.
 const ATTEMPTS: u32 = 50;
-
-/// A loopback address with a port the operating system just handed out and took back, so the
-/// peer can bind it, and bind it again after a restart.
-fn fixed_port() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
-    let port = listener.local_addr().expect("the port").port();
-    format!("tcp://127.0.0.1:{port}")
-}
 
 fn job(payload: &'static [u8]) -> OutgoingMessage<'static, BytesMut> {
     OutgoingMessage::produced("jobs", BytesMut::from(payload))
@@ -46,7 +39,7 @@ fn job(payload: &'static [u8]) -> OutgoingMessage<'static, BytesMut> {
 /// the peer receives it once it binds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dialing_publish_before_the_peer_binds_reaches_it_once_it_does() {
-    let address = fixed_port();
+    let address = address();
     let dialing = ZmqQueue::new(ZmqEndpoint::connect(address.clone()))
         .connect()
         .await
@@ -80,7 +73,7 @@ async fn a_dialing_publish_before_the_peer_binds_reaches_it_once_it_does() {
 /// every run of it on the same address.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dialing_subscription_receives_from_every_run_of_its_ventilator() {
-    let address = fixed_port();
+    let address = address();
     let worker = ZmqQueue::new(ZmqEndpoint::connect(address.clone()))
         .connect()
         .await
@@ -204,7 +197,7 @@ async fn runs_until_quiet(runs: &mut UnboundedReceiver<String>) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_that_ran_out_of_time_never_reaches_a_responder_that_comes_up_later() {
-    let address = fixed_port();
+    let address = address();
     let asking = ZmqRpc::new(ZmqEndpoint::connect(address.clone()))
         .connect()
         .await
@@ -226,7 +219,7 @@ async fn a_request_that_ran_out_of_time_never_reaches_a_responder_that_comes_up_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_dropped_by_its_caller_never_reaches_a_responder_that_comes_up_later() {
-    let address = fixed_port();
+    let address = address();
     let asking = ZmqRpc::new(ZmqEndpoint::connect(address.clone()))
         .connect()
         .await
@@ -250,7 +243,7 @@ async fn a_request_dropped_by_its_caller_never_reaches_a_responder_that_comes_up
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_to_a_responder_that_is_up_runs_its_handler_once() {
-    let address = fixed_port();
+    let address = address();
     let (running, mut runs) = responder(&address, Duration::ZERO).await;
     let asking = ZmqRpc::new(ZmqEndpoint::connect(address))
         .connect()
@@ -268,7 +261,7 @@ async fn a_request_to_a_responder_that_is_up_runs_its_handler_once() {
 /// The responder has the request already when the limit runs out, so its handler runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_that_a_slow_responder_already_took_runs_its_handler_once() {
-    let address = fixed_port();
+    let address = address();
     let (running, mut runs) = responder(&address, Duration::from_millis(500)).await;
     let asking = ZmqRpc::new(ZmqEndpoint::connect(address))
         .connect()
@@ -289,7 +282,7 @@ async fn a_request_that_a_slow_responder_already_took_runs_its_handler_once() {
 /// The limit covers the wait for a peer: a responder that comes up within it takes the request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_whose_responder_comes_up_within_the_limit_is_answered() {
-    let address = fixed_port();
+    let address = address();
     let asking = ZmqRpc::new(ZmqEndpoint::connect(address.clone()))
         .connect()
         .await
@@ -312,7 +305,7 @@ async fn a_request_whose_responder_comes_up_within_the_limit_is_answered() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_request_to_a_responder_that_is_up_is_answered() {
     const LARGE: usize = 8 * 1024 * 1024;
-    let address = fixed_port();
+    let address = address();
     let (running, mut runs) = responder(&address, Duration::ZERO).await;
     let asking = ZmqRpc::new(ZmqEndpoint::connect(address))
         .connect()
