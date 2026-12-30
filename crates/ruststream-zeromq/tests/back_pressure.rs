@@ -175,6 +175,7 @@ mod two_addresses {
     // the `block_on` of the test or of the subscriber's thread.
     #![allow(clippy::future_not_send)]
 
+    use std::collections::BTreeSet;
     use std::convert::Infallible;
     use std::net::TcpListener;
     use std::thread;
@@ -184,6 +185,7 @@ mod two_addresses {
     use ruststream_zeromq::{ZmqQueue, ZmqQueuePublish};
     use serde::{Deserialize, Serialize};
     use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+    use tokio::sync::watch;
     use tokio::time::{sleep, timeout};
 
     use super::*;
@@ -194,6 +196,8 @@ mod two_addresses {
     const JOBS_OF_BOTH: usize = 20_000;
     /// The size of one published event.
     const PAD: usize = 1024;
+    /// How long nothing new may arrive before what has not arrived counts as lost.
+    const LOST: Duration = Duration::from_secs(30);
 
     #[derive(Deserialize, Serialize, Outgoing)]
     struct Job {
@@ -217,6 +221,21 @@ mod two_addresses {
     #[derive(Clone)]
     struct Seen(UnboundedSender<u64>);
 
+    /// How far the publishing service's handler has come.
+    #[derive(Clone, Copy, Default, PartialEq)]
+    struct Progress {
+        /// The last job it finished.
+        finished: u64,
+        /// The job whose quote it is publishing now.
+        at_quote: Option<u64>,
+    }
+
+    #[derive(Clone)]
+    struct Market {
+        published: UnboundedSender<u64>,
+        progress: watch::Sender<Progress>,
+    }
+
     #[derive(OutSlot)]
     #[publishes(Event)]
     struct Quotes;
@@ -228,13 +247,13 @@ mod two_addresses {
     #[subscriber("jobs")]
     async fn quote(
         job: &Job,
-        ctx: &mut Context<'_, (), Seen>,
+        ctx: &mut Context<'_, (), Market>,
         Out(quotes): Out<impl Publisher, Quotes>,
     ) -> HandlerOutcome {
         match quotes.message(&event(job.n)).to("quote").publish().await {
             Ok(()) => {
                 // The test stops listening once it has seen the stream stand.
-                let _ = ctx.state().0.send(job.n);
+                let _ = ctx.state().published.send(job.n);
                 HandlerOutcome::ack()
             }
             Err(_) => HandlerOutcome::retry(),
@@ -242,9 +261,16 @@ mod two_addresses {
     }
 
     #[subscriber("jobs")]
-    async fn alert(job: &Job, Out(alerts): Out<impl Publisher, Alerts>) -> HandlerOutcome {
+    async fn alert(
+        job: &Job,
+        ctx: &mut Context<'_, (), Market>,
+        Out(alerts): Out<impl Publisher, Alerts>,
+    ) -> HandlerOutcome {
         match alerts.message(&event(job.n)).to("alert").publish().await {
-            Ok(()) => HandlerOutcome::ack(),
+            Ok(()) => {
+                ctx.state().progress.send_modify(|p| p.finished = job.n);
+                HandlerOutcome::ack()
+            }
             Err(_) => HandlerOutcome::retry(),
         }
     }
@@ -252,15 +278,15 @@ mod two_addresses {
     #[subscriber("jobs")]
     async fn quote_and_alert(
         job: &Job,
+        ctx: &mut Context<'_, (), Market>,
         Out(quotes): Out<impl Publisher, Quotes>,
         Out(alerts): Out<impl Publisher, Alerts>,
     ) -> HandlerOutcome {
-        if quotes
-            .message(&event(job.n))
-            .to("quote")
-            .publish()
-            .await
-            .is_err()
+        let progress = &ctx.state().progress;
+        progress.send_modify(|p| p.at_quote = Some(job.n));
+        let quoted = quotes.message(&event(job.n)).to("quote").publish().await;
+        progress.send_modify(|p| p.at_quote = None);
+        if quoted.is_err()
             || alerts
                 .message(&event(job.n))
                 .to("alert")
@@ -270,6 +296,7 @@ mod two_addresses {
         {
             return HandlerOutcome::retry();
         }
+        progress.send_modify(|p| p.finished = job.n);
         HandlerOutcome::ack()
     }
 
@@ -292,15 +319,15 @@ mod two_addresses {
     }
 
     /// The publishing service: one handler a stream, or one handler for both. The handler of the
-    /// quotes alone reports each job it has published to `published`.
-    async fn publishing(at: &Addresses, one_handler: bool, published: Seen) -> RunningApp {
+    /// quotes alone reports each job it has published to `market.published`.
+    async fn publishing(at: &Addresses, one_handler: bool, market: Market) -> RunningApp {
         let quotes = ZmqFanout::new(ZmqEndpoint::bind(at.quotes.clone())).bindable();
         let to_quotes = quotes.bind(Publish);
         let alerts = ZmqFanout::new(ZmqEndpoint::bind(at.alerts.clone())).bindable();
         let to_alerts = alerts.bind(Publish);
         let jobs = ZmqQueue::new(ZmqEndpoint::bind(at.quote_jobs.clone()));
         let app = RustStream::new(AppInfo::new("market", "0.0.0"))
-            .on_startup(async move |()| Ok::<_, Infallible>(published));
+            .on_startup(async move |()| Ok::<_, Infallible>(market));
         let app = if one_handler {
             app.with_broker(jobs, |b| {
                 b.include(quote_and_alert)
@@ -372,25 +399,111 @@ mod two_addresses {
             .is_ok()
     }
 
-    /// How many numbered events arrive until `wanted` have, or none has for [`STALL`]. The
-    /// warm-up's zeroes do not count.
-    async fn arrivals(seen: &mut UnboundedReceiver<u64>, wanted: usize) -> usize {
+    /// How many jobs of the first stream are finished until `wanted` are, or none has been for
+    /// [`STALL`]. The warm-up's zeroes do not count.
+    async fn finished(published: &mut UnboundedReceiver<u64>, wanted: usize) -> usize {
         let mut count = 0;
         while count < wanted
-            && let Ok(Some(n)) = timeout(STALL, seen.recv()).await
+            && let Ok(Some(n)) = timeout(STALL, published.recv()).await
         {
             count += usize::from(n != 0);
         }
         count
     }
 
+    /// The numbers of the alerts that arrived. The warm-up's zeroes do not count.
+    #[derive(Default)]
+    struct Arrivals {
+        came: BTreeSet<u64>,
+        twice: BTreeSet<u64>,
+    }
+
+    /// Takes alerts until the numbers up to `wanted` are all there, or nothing has arrived for
+    /// [`LOST`]. A handler given in `standing` also ends the wait once it has been publishing one
+    /// quote, with no alert arriving, for [`STALL`].
+    async fn gather(
+        seen: &mut UnboundedReceiver<u64>,
+        into: &mut Arrivals,
+        wanted: usize,
+        standing: Option<&watch::Receiver<Progress>>,
+    ) {
+        let mut quiet = Duration::ZERO;
+        // A job the feeder gave up on may still arrive, with a number past `wanted`.
+        while into.came.len() - into.came.range(wanted as u64 + 1..).count() < wanted
+            && quiet < LOST
+        {
+            let before = standing.map(|progress| *progress.borrow());
+            if let Ok(n) = timeout(STALL, seen.recv()).await {
+                let n = n.expect("the reader of the alerts runs");
+                quiet = Duration::ZERO;
+                if n != 0 && !into.came.insert(n) {
+                    into.twice.insert(n);
+                }
+            } else {
+                quiet += STALL;
+                if before.is_some_and(|p| p.at_quote.is_some())
+                    && before == standing.map(|progress| *progress.borrow())
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Numbers as ranges, the first forty of them.
+    fn ranges(numbers: &BTreeSet<u64>) -> String {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for &n in numbers {
+            match ranges.last_mut() {
+                Some((_, last)) if *last + 1 == n => *last = n,
+                _ => ranges.push((n, n)),
+            }
+        }
+        let shown: Vec<String> = ranges
+            .iter()
+            .take(40)
+            .map(|(first, last)| format!("{first}..={last}"))
+            .collect();
+        format!(
+            "{} numbers in {} ranges: {}",
+            numbers.len(),
+            ranges.len(),
+            shown.join(" ")
+        )
+    }
+
     struct Run {
         /// Jobs of the second stream the service's queue took.
         fed: usize,
         /// Alerts that arrived while the subscriber of the quotes was still there.
-        alerts: usize,
-        /// Alerts that arrived once it had left.
-        after_leave: usize,
+        before_leave: BTreeSet<u64>,
+        /// Every alert that arrived.
+        alerts: Arrivals,
+        /// The last job the handler of the alerts finished.
+        finished: u64,
+    }
+
+    impl Run {
+        fn missing(&self) -> BTreeSet<u64> {
+            (1..=self.fed as u64)
+                .filter(|n| !self.alerts.came.contains(n))
+                .collect()
+        }
+
+        /// What tells a lost alert (its job was finished) from a lost job.
+        fn account(&self) -> String {
+            let after_leave = &self.alerts.came - &self.before_leave;
+            format!(
+                "never came: {}\ncame before the leave: {}\ncame after the leave: {}\n\
+                 came twice: {}\nthe last job the handler finished: {} of {} fed",
+                ranges(&self.missing()),
+                ranges(&self.before_leave),
+                ranges(&after_leave),
+                ranges(&self.alerts.twice),
+                self.finished,
+                self.fed
+            )
+        }
     }
 
     /// Fills the first stream, whose only subscriber never reads, then publishes the second.
@@ -402,7 +515,12 @@ mod two_addresses {
             alert_jobs: address(),
         };
         let (published_tx, mut published) = mpsc::unbounded_channel();
-        let service = publishing(&at, one_handler, Seen(published_tx)).await;
+        let (progress_tx, progress) = watch::channel(Progress::default());
+        let market = Market {
+            published: published_tx,
+            progress: progress_tx,
+        };
+        let service = publishing(&at, one_handler, market).await;
         let (leave, quotes_process) = stuck_subscriber(at.quotes.clone());
         let (alerts_tx, mut alerts_seen) = mpsc::unbounded_channel();
         let desk = subscribing!(at.alerts.clone(), read_alerts, Seen(alerts_tx));
@@ -449,7 +567,7 @@ mod two_addresses {
             // sign of it: they are small, and the kernel's buffers alone may hold all of them.
             let sent = n - 1;
             assert!(
-                arrivals(&mut published, sent).await < sent,
+                finished(&mut published, sent).await < sent,
                 "the first stream never stood"
             );
         }
@@ -463,35 +581,44 @@ mod two_addresses {
             }
             wanted
         };
-        let (fed, alerts) = tokio::join!(feeding, arrivals(&mut alerts_seen, wanted));
+        let mut alerts = Arrivals::default();
+        let standing = one_handler.then_some(&progress);
+        let (fed, ()) = tokio::join!(
+            feeding,
+            gather(&mut alerts_seen, &mut alerts, wanted, standing)
+        );
+        let before_leave = alerts.came.clone();
 
         leave.send(()).expect("the subscriber waits");
         quotes_process.join().expect("it left");
-        let after_leave = arrivals(&mut alerts_seen, fed - alerts).await;
+        gather(&mut alerts_seen, &mut alerts, fed, None).await;
+        let finished = progress.borrow().finished;
 
         desk.shutdown().await.expect("stops");
         service.shutdown().await.expect("stops");
         Run {
             fed,
+            before_leave,
             alerts,
-            after_leave,
+            finished,
         }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stuck_subscriber_of_one_address_does_not_stop_another() {
         let run = run(false).await;
-        assert_eq!((run.fed, run.alerts), (JOBS, JOBS));
+        assert_eq!(run.fed, JOBS);
+        assert!(run.missing().is_empty(), "{}", run.account());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn one_handler_of_both_addresses_stands_at_the_stuck_one() {
         let run = run(true).await;
         assert!(
-            run.alerts < run.fed,
+            run.before_leave.len() < run.fed,
             "all {} alerts passed the stuck address",
             run.fed
         );
-        assert_eq!(run.after_leave, run.fed - run.alerts, "once it has left");
+        assert!(run.missing().is_empty(), "{}", run.account());
     }
 }
