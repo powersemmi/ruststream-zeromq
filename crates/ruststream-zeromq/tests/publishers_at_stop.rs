@@ -855,3 +855,54 @@ async fn a_stop_takes_nothing_queued_for_an_own_subscription_that_is_open() {
         got.insert(number(next.expect("open").expect("a delivery").payload()));
     }
 }
+
+/// Runs the stop of a broker whose publisher listens at `at` and whose peer does not read to its
+/// limit, and answers what a subscription of another broker on that address got at once after it.
+async fn bound_after_a_stop_at_the_limit(at: &str, fan_out: bool) -> Result<(), String> {
+    let kind = if fan_out {
+        SocketType::Sub
+    } else {
+        SocketType::Pull
+    };
+    let peer = unread(kind, true, at).await;
+    let bound = if fan_out {
+        let connected = ZmqFanout::new(ZmqEndpoint::bind(at))
+            .connect()
+            .await
+            .expect("connects");
+        let publisher = connected.publisher();
+        // The first publish attaches; the peer's filter arrives a moment later.
+        publish(&publisher, "events", 0, 16).await;
+        sleep(Duration::from_millis(300)).await;
+        fill(&publisher, "events", "fan-out").await;
+        connected.shutdown().await.expect("the stop succeeds");
+        let next = ZmqFanout::new(ZmqEndpoint::bind(at))
+            .connect()
+            .await
+            .expect("the next broker connects");
+        next.subscribe("events").await.map(drop)
+    } else {
+        let connected = ZmqQueue::new(ZmqEndpoint::bind(at))
+            .connect()
+            .await
+            .expect("connects");
+        let publisher = connected.publisher();
+        fill(&publisher, "jobs", "queue").await;
+        connected.shutdown().await.expect("the stop succeeds");
+        let next = ZmqQueue::new(ZmqEndpoint::bind(at))
+            .connect()
+            .await
+            .expect("the next broker connects");
+        next.subscribe("jobs").await.map(drop)
+    };
+    drop(peer);
+    bound.map_err(|error| error.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_that_reaches_its_limit_leaves_the_address_free() {
+    for fan_out in [false, true] {
+        let bound = bound_after_a_stop_at_the_limit(&address(), fan_out).await;
+        assert_eq!(bound, Ok(()), "fan-out: {fan_out}");
+    }
+}
