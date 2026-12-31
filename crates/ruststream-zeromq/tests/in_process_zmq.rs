@@ -8,10 +8,11 @@
 
 #![cfg(feature = "testing")]
 
+use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use ruststream::testing::{InProcess, TestableBroker};
 use ruststream::{
     Broker, ConnectedBroker, FromFramework, HeaderMap, IncomingMessage, OutgoingMessage,
@@ -20,7 +21,7 @@ use ruststream::{
 use ruststream_zeromq::rpc::prelude::Request;
 use ruststream_zeromq::{
     Connect, ConnectedZmqFanout, ConnectedZmqQueue, ConnectedZmqRpc, ZmqEndpoint, ZmqError,
-    ZmqFanout, ZmqQueue, ZmqRpc,
+    ZmqFanout, ZmqQueue, ZmqRpc, ZmqRpcPublisher,
 };
 use tokio::time::timeout;
 
@@ -465,6 +466,88 @@ async fn an_answer_for_another_subscription_is_refused_in_process() {
         .expect_err("another subscription read the request")
         .to_string();
     assert!(refused.contains(OTHER_SOCKET), "{refused}");
+}
+
+/// What publishing `b"{}"` to `address` does: the refusal, with the message checked to have come
+/// back, or a word for what happened instead.
+async fn publish_to(publisher: &ZmqRpcPublisher, address: &str) -> String {
+    let message = OutgoingMessage::new(address, b"{}".as_slice());
+    match AssertUnwindSafe(publisher.publish(message, None))
+        .catch_unwind()
+        .await
+    {
+        Err(_) => "panicked".to_owned(),
+        Ok(Ok(())) => "sent".to_owned(),
+        Ok(Err(failed)) => {
+            let refusal = failed.error().to_string();
+            match failed.into_message() {
+                Some(back) if back.payload() == b"{}" => refusal,
+                _ => format!("not handed back: {refusal}"),
+            }
+        }
+    }
+}
+
+/// An address is data from outside, a `reply-to` that came through a queue among others: what is
+/// not one this crate writes is refused, over sockets and in process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_reply_address_is_refused() {
+    const MALFORMED: &[&str] = &[
+        // Non-ASCII, in the identity and in a number of 16 bytes.
+        "zmq-reply:a\u{e9}b",
+        "zmq-reply:a\u{e9}aaaaaaaaaaaaa.000000000000000000",
+        // A sign is no digit.
+        "zmq-reply:+a",
+        "zmq-reply:+123456789abcdef.000000000000000000",
+        // An odd length, no identity, and two dots.
+        "zmq-reply:abc",
+        "zmq-reply:",
+        "zmq-reply:0123456789abcdef.",
+        "zmq-reply:0123456789abcdef.00.00",
+        // A number of 15 digits and of 17.
+        "zmq-reply:0123456789abcde.000000000000000000",
+        "zmq-reply:00123456789abcdef.000000000000000000",
+    ];
+    // Well formed, in upper case too, and refused for what they name. A ROUTER that has no such
+    // peer keeps the message.
+    const WELL_FORMED: &[(&str, &str)] = &[
+        ("zmq-reply:DEADBEEF", "no route to peer"),
+        (
+            "zmq-reply:0123456789ABCDEF.000000000000000000",
+            "another responder socket",
+        ),
+    ];
+
+    let socket = ZmqRpc::new(ZmqEndpoint::bind(LOOPBACK))
+        .connect()
+        .await
+        .expect("the exchange connects");
+    let _over_socket = socket.subscribe("greeter").await.expect("the responder");
+    let in_process = bound_rpc().await;
+    let _in_process = in_process
+        .subscribe("greeter")
+        .await
+        .expect("the responder");
+
+    let mut wrong = Vec::new();
+    for (transport, publisher) in [
+        ("socket", socket.publisher()),
+        ("in process", in_process.publisher()),
+    ] {
+        let expected = MALFORMED
+            .iter()
+            .map(|address| (*address, "malformed reply address"))
+            .chain(WELL_FORMED.iter().copied());
+        for (address, reason) in expected {
+            let got = publish_to(&publisher, address).await;
+            let kept = got.starts_with("not handed back") && reason != "no route to peer";
+            if !got.contains(reason) || kept {
+                wrong.push(format!("{transport} {address}: {got}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    socket.shutdown().await.expect("the exchange shuts down");
 }
 
 /// A request a foreign peer sends arrives stamped with that peer, and an answer to the stamp is
