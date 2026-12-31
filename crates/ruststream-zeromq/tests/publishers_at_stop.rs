@@ -972,3 +972,67 @@ async fn a_stopped_broker_sends_nothing_to_the_next_one_on_its_address() {
         drop(held);
     }
 }
+
+/// What `subscriber` yields until nothing new has arrived for [`QUIET`].
+async fn yielded<S: Subscriber>(mut subscriber: S) -> BTreeSet<u64> {
+    let mut stream = std::pin::pin!(subscriber.stream());
+    let mut got = BTreeSet::new();
+    while let Ok(Some(delivery)) = timeout(QUIET, stream.next()).await {
+        got.insert(number(delivery.expect("a delivery").payload()));
+    }
+    got
+}
+
+/// The limit is one of a stop: a broker dropped with its publisher and never shut down has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broker_dropped_without_a_stop_delivers_to_a_peer_that_comes_late() {
+    let at = address();
+    let connected = ZmqQueue::new(ZmqEndpoint::connect(at.clone()))
+        .connect()
+        .await
+        .expect("connects");
+    let publisher = connected.publisher();
+    for n in 0..SMALL {
+        publish(&publisher, "jobs", n, 100).await;
+    }
+    drop(connected);
+    drop(publisher);
+    // Longer than a stop gives a delivery.
+    sleep(Duration::from_millis(6500)).await;
+    let late = ZmqQueue::new(ZmqEndpoint::bind(at))
+        .connect()
+        .await
+        .expect("the late peer connects");
+    let got = yielded(late.subscribe("jobs").await.expect("subscribes")).await;
+    assert_eq!(got.len() as u64, SMALL);
+}
+
+/// A subscription that took the place of a closed one on the address is an open one to a stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_takes_nothing_queued_for_an_own_subscription_that_reopened() {
+    const QUEUED: u64 = 40;
+    let at = address();
+    let connected = ZmqQueue::new(ZmqEndpoint::bind(at.clone()))
+        .connect()
+        .await
+        .expect("connects");
+    let publisher = ZmqQueuePublish.pair(&connected).await.expect("pairs");
+    let reader = Reader::start(ZmqQueue::new(ZmqEndpoint::connect(at)), "jobs");
+    warm_up(&publisher, "jobs", &reader).await;
+    drop(connected.subscribe("jobs").await.expect("subscribes"));
+    drop(reader);
+    // The socket notices that both connections have gone.
+    sleep(Duration::from_millis(300)).await;
+    let mut own = connected.subscribe("jobs").await.expect("subscribes");
+    {
+        let mut stream = std::pin::pin!(own.stream());
+        publish(&publisher, "jobs", WARM, 16).await;
+        let first = timeout(HUNG, stream.next()).await.expect("dials again");
+        first.expect("open").expect("a delivery");
+    }
+    for n in 0..QUEUED {
+        publish(&publisher, "jobs", n, 1024 * 1024).await;
+    }
+    stop_time(connected).await;
+    assert_eq!(yielded(own).await.len() as u64, QUEUED);
+}

@@ -1,12 +1,12 @@
 //! Machinery shared by the three socket patterns.
 
 use std::fmt;
-use std::future::Future;
+use std::future::{Future, pending};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::panic;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -222,8 +222,6 @@ pub(crate) struct Listener {
     pub(crate) address: String,
     /// The subscription that bound it, which is what receives a message sent there.
     pub(crate) subscription: String,
-    /// Set once that subscription has closed.
-    closed: AtomicBool,
 }
 
 /// The subscription of this service a publisher's socket dials.
@@ -318,6 +316,13 @@ impl Lifecycle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Whether a subscription of this service is open at `address`: the one a publisher dialed, or
+    /// a later one that took its place there.
+    fn subscribed_at(&self, address: &str) -> bool {
+        self.listener()
+            .is_some_and(|listener| listener.address == address)
     }
 
     /// Runs `attach` on the runtime the broker connected on and returns its outcome: one spawn
@@ -468,7 +473,7 @@ impl Lifecycle {
     /// `listening` is the address it listens on itself, `local` the subscription of this service
     /// it dials.
     pub(crate) fn outlet(
-        &self,
+        self: &Arc<Self>,
         socket: Socket,
         listening: Option<WireEndpoint>,
         local: Option<Arc<Listener>>,
@@ -487,6 +492,7 @@ impl Lifecycle {
                 release,
                 self.closing(),
                 Arc::clone(&own),
+                Arc::downgrade(self),
                 Arc::from(self.endpoint.address()),
             ),
             &self.runtime,
@@ -630,7 +636,6 @@ impl Lifecycle {
         // refused with the reason.
         let address = bind().await?;
         let listener = Arc::new(Listener {
-            closed: AtomicBool::new(false),
             address,
             subscription: subscription.to_owned(),
         });
@@ -826,26 +831,28 @@ struct Publishing {
 /// The one way a publisher's socket closes, listening or dialing, whether its publishers went
 /// first or the broker's stop did.
 ///
-/// In a running service the socket delivers what it accepted for as long as that takes. A stop
-/// gives it [`CLOSE_LINGER`] more, counted from the stop, and what its peers have not taken by
-/// then is lost. A socket with no peer but a subscription of this service has the same time, and
-/// the stop does not wait for it: nobody reads that subscription once the service stops.
+/// In a running service, and once its broker was dropped without a shutdown, the socket delivers
+/// what it accepted for as long as that takes. A stop gives it [`CLOSE_LINGER`] more, counted from
+/// the stop, and what its peers have not taken by then is lost. A socket with no peer but a
+/// subscription of this service has the same time, and the stop does not wait for it: nobody reads
+/// that subscription once the service stops.
 ///
 /// While peers that dialed the socket are connected, a stop waits for them. It cannot tell what is
 /// queued for them from what is queued for the subscription, so it may wait out the limit for the
-/// latter, unless the publisher is still held and the subscription has closed: then the socket
-/// leaves the subscription first.
+/// latter, unless the publisher is still held and no subscription is open at that address: then the
+/// socket leaves it first.
 async fn close_publisher(
     socket: Socket,
     mut release: oneshot::Receiver<Option<TaskTrackerToken>>,
     closing: watch::Receiver<bool>,
     own: Arc<OnceLock<OwnDial>>,
+    lifecycle: Weak<Lifecycle>,
     endpoint: Arc<str>,
 ) {
     // A token sent after the stop stays in the channel, which lives as long as this task.
     let _address = tokio::select! {
         address = &mut release => address.ok().flatten(),
-        () = dial::shutdown(closing.clone()) => None,
+        () = stop(closing.clone()) => None,
     };
     let mut only_own = false;
     if let Some(own) = own.get() {
@@ -853,7 +860,9 @@ async fn close_publisher(
         only_own = !has_accepted_peer(&socket, own.accepted_up_to).await;
         if *closing.borrow()
             && own.accepted_up_to.is_some()
-            && own.listener.closed.load(Ordering::Acquire)
+            && !lifecycle
+                .upgrade()
+                .is_some_and(|lifecycle| lifecycle.subscribed_at(&own.listener.address))
         {
             // Drops what is queued for the closed subscription, and leaves the accepted peers.
             if let Err(err) = socket.disconnect(own.listener.address.as_str()).await {
@@ -871,7 +880,15 @@ async fn close_publisher(
     tokio::select! {
         () = &mut close => {}
         // Goes on to its limit in a task of its own, which no stop waits for.
-        () = dial::shutdown(closing) => drop(tokio::spawn(close)),
+        () = stop(closing) => drop(tokio::spawn(close)),
+    }
+}
+
+/// Resolves once the broker has been shut down, and never for one that was dropped without a
+/// shutdown: no stop limits the delivery of its publishers then.
+async fn stop(mut closing: watch::Receiver<bool>) {
+    if closing.wait_for(|closed| *closed).await.is_err() {
+        pending::<()>().await;
     }
 }
 
@@ -882,7 +899,7 @@ async fn deliver_and_close(socket: Socket, closing: watch::Receiver<bool>, endpo
     let mut close = pin!(socket.close_with_linger(None));
     let ended = tokio::select! {
         ended = &mut close => Some(ended),
-        () = dial::shutdown(closing) => timeout(CLOSE_LINGER, &mut close).await.ok(),
+        () = stop(closing) => timeout(CLOSE_LINGER, &mut close).await.ok(),
     };
     let ended = if let Some(ended) = ended {
         ended
@@ -1149,7 +1166,6 @@ impl Drop for BoundSlot {
             return;
         };
         lifecycle.state.fetch_or(UNSUBSCRIBED, Ordering::Release);
-        self.listener.closed.store(true, Ordering::Release);
         let mut slot = lifecycle
             .listener
             .lock()
