@@ -65,8 +65,10 @@ that thread's runtime.
 
 Every publish survives being dropped: the client takes a message whole or not at all, so a
 dropped publish sends nothing and leaves the publisher as it was. A socket that is dropped still
-delivers what it accepted, as a libzmq socket does. The DEALER of a request is the exception: it
-closes with its request and drops what is not on the wire yet.
+delivers what it accepted, as a libzmq socket does, until a
+[shutdown](../components/broker/shutdown.md) of its broker gives a publisher's socket five seconds
+more. The DEALER of a request is the exception: it closes with its request and drops what is not on
+the wire yet.
 
 ## In process
 

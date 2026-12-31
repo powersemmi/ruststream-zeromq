@@ -471,10 +471,14 @@ impl<Role: EndpointRole, Env: Envelope> ConnectedBroker for ConnectedZmqFanout<R
     type Error = ZmqError;
     type Closed = ();
 
-    /// Closes the connection, and returns once the sockets of the subscriptions and publishers
-    /// already dropped have let their addresses go, so the next broker binds them at once. A
-    /// fan-out subscription still open keeps its address until it is dropped, and so does a
-    /// publisher that listens on the endpoint itself. The wait is bounded.
+    /// Closes the connection, delivers what the publishers accepted, held or dropped, and returns
+    /// once the closing sockets have let their addresses go.
+    ///
+    /// The delivery has five seconds from the call for all sockets of the broker, and what a peer
+    /// has not taken by then is lost and logged. A publisher that reaches a subscription of the
+    /// same service is not waited for. A publish waiting for room is refused with
+    /// [`ZmqError::NotConnected`] and its message. A fan-out subscription still open keeps its
+    /// address until it is dropped.
     async fn shutdown(self) -> Result<(), Self::Error> {
         self.lifecycle.close();
         self.lifecycle.stopped().await;
@@ -593,6 +597,12 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
     ///
     /// Cancel-safe. The socket takes a message whole or not at all, so a publish dropped while it
     /// waits for a slow subscriber sends nothing and leaves the publisher as it was.
+    ///
+    /// # Errors
+    ///
+    /// [`ZmqError::NotConnected`] once the broker has shut down, a publish waiting for room
+    /// included, with the message. Only a publish that meets its socket already closing comes
+    /// back without the message, which was not sent.
     // The slot guard intentionally spans the lazy attach and the send, so a subscription that
     // takes the endpoint back waits for the send in flight.
     #[allow(clippy::significant_drop_tightening)]

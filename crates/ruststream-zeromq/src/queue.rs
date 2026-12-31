@@ -504,10 +504,14 @@ impl<Role: EndpointRole, Env: Envelope> ConnectedBroker for ConnectedZmqQueue<Ro
     type Error = ZmqError;
     type Closed = ();
 
-    /// Closes the connection, and returns once the sockets of the subscriptions and publishers
-    /// already dropped have let their addresses go, so the next broker binds them at once. A
-    /// queue subscription still open keeps its address until it is dropped, and so does a
-    /// publisher that listens on the endpoint itself. The wait is bounded.
+    /// Closes the connection, delivers what the publishers accepted, held or dropped, and returns
+    /// once the closing sockets have let their addresses go.
+    ///
+    /// The delivery has five seconds from the call for all sockets of the broker, and what a peer
+    /// has not taken by then is lost and logged. A publisher that reaches a subscription of the
+    /// same service is not waited for. A publish waiting for room is refused with
+    /// [`ZmqError::NotConnected`] and its message. A queue subscription still open keeps its
+    /// address until it is dropped.
     async fn shutdown(self) -> Result<(), Self::Error> {
         self.lifecycle.close();
         self.lifecycle.stopped().await;
@@ -837,6 +841,12 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
     ///
     /// Cancel-safe. The socket takes a message whole or not at all, so a publish dropped while the
     /// peer applies back-pressure sends nothing and leaves the publisher as it was.
+    ///
+    /// # Errors
+    ///
+    /// [`ZmqError::NotConnected`] once the broker has shut down, a publish waiting for room
+    /// included, with the message. Only a publish that meets its socket already closing comes
+    /// back without the message, which was not sent.
     async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,

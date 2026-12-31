@@ -52,8 +52,11 @@ its own at startup, one that dials on its first publish, and a send before the p
 queued to it and delivered when it appears.
 
 [Shutdown](../components/broker/shutdown.md) marks the connection closed, closes every responder's
-socket and returns once the closing sockets have let their addresses go. The closed form carries no
-report. A publisher handed out earlier answers
+socket, delivers what the queue and fan-out publishers accepted and returns once the closing
+sockets have let their addresses go. The delivery has five seconds in all, and what a peer has not
+taken by then is lost and logged. A publisher that reaches a subscription of the same service is not
+waited for. A publish still waiting for room ends with `NotConnected` and its message. The closed
+form carries no report. A publisher handed out earlier answers
 [`ZmqError::NotConnected`](../components/broker/errors.md) from then on.
 
 A subscription stops when the runtime drops it. Dropping a queue or a fan-out subscription closes
