@@ -1,6 +1,7 @@
 //! A closed subscription frees its address: the next one opens on it, and a stopped broker leaves
 //! it to whoever binds next.
 
+use std::net::TcpListener;
 use std::pin::pin;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,9 +17,11 @@ use ruststream_zeromq::{
     ConnectedZmqRpc, ZmqEndpoint, ZmqFanout, ZmqQueue, ZmqRequest, ZmqRpc, ZmqRpcPublisher,
     ZmqRpcSubscriber,
 };
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Handle};
 use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, yield_now};
 use tokio::time::{sleep, timeout};
 
 use crate::loopback::{address, release};
@@ -667,6 +670,44 @@ async fn a_close_that_delivers_everything_is_not_logged() {
     assert_eq!(lost(&log), Vec::<String>::new());
 }
 
+/// A PUSH in raw ZMTP that has sent one message and then neither reads nor closes, as the socket of
+/// a host that lost its power.
+async fn frozen_push(address: &str) -> TcpStream {
+    let port = address.strip_prefix("tcp://").expect("a TCP address");
+    let mut push = TcpStream::connect(port).await.expect("dials");
+    // The greeting of the NULL mechanism, version 3.0.
+    let mut greeting = [0; 64];
+    greeting[..11].copy_from_slice(&[0xff, 0, 0, 0, 0, 0, 0, 0, 1, 0x7f, 3]);
+    greeting[12..16].copy_from_slice(b"NULL");
+    push.write_all(&greeting).await.expect("greets");
+    push.write_all(b"\x04\x1a\x05READY\x0bSocket-Type\x00\x00\x00\x04PUSH")
+        .await
+        .expect("is ready");
+    push.write_all(b"\x01\x04echo\x01\x00\x00\x03job")
+        .await
+        .expect("sends");
+    push
+}
+
+/// A queue subscription has nothing to deliver, so a peer that holds its close up loses nothing.
+#[tokio::test]
+async fn a_frozen_sender_is_not_logged_as_a_loss() {
+    let (log, _capturing) = Warnings::capture();
+    let address = address();
+    let connected = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
+        .connect()
+        .await
+        .expect("connects");
+    let mut subscriber = connected.subscribe("echo").await.expect("opens");
+    let push = frozen_push(&address).await;
+    drop(next(&mut subscriber).await);
+    drop(subscriber);
+    drop(connected.subscribe("echo").await.expect("opens again"));
+    connected.shutdown().await.expect("shuts down");
+    assert_eq!(lost(&log), Vec::<String>::new());
+    drop(push);
+}
+
 /// The attaching goes on when its caller gives up, and meets a broker that has shut down.
 #[tokio::test]
 async fn a_responder_abandoned_while_opening_does_not_keep_the_address_of_a_stopped_broker() {
@@ -693,6 +734,76 @@ async fn a_responder_abandoned_while_opening_does_not_keep_the_address_of_a_stop
     next.shutdown().await.expect("shuts down");
     drop(publisher);
 }
+
+/// A reopening whose caller gave up while the closed socket was still delivering goes on waiting
+/// for that socket, as the stop does, and must not take the address the stop leaves free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reopening_given_up_while_it_waits_leaves_the_address_to_the_next_broker() {
+    let address = address();
+    let connected = bound_rpc(&address).await;
+    let mut subscriber = connected.subscribe("echo").await.expect("opens");
+    let unread = unread(&address, &connected, &mut subscriber).await;
+    drop(subscriber);
+    timeout(Duration::from_millis(500), connected.subscribe("echo"))
+        .await
+        .expect_err("the closed socket still holds the address");
+    connected.shutdown().await.expect("shuts down");
+
+    // Asked again and again, since the reopening wakes beside the stop: whoever binds next may
+    // come at any moment.
+    let port = address.strip_prefix("tcp://").expect("a TCP address");
+    for _ in 0..500 {
+        drop(TcpListener::bind(port).expect("the address stays free"));
+        yield_now().await;
+    }
+    let _sent_or_refused = ended(unread.standing).await;
+    drop(unread.requester);
+}
+
+macro_rules! a_publisher_takes_the_address_over {
+    ($name:ident, $broker:ty, $kind:expr) => {
+        /// A publisher that attaches once the subscription has gone listens on the endpoint
+        /// itself, so it waits for the closed socket as the next subscription does.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $name() {
+            let address = address();
+            let sender = sending($kind, &address, pushed()).await;
+            let connected = <$broker>::new(ZmqEndpoint::bind(address.clone()))
+                .connect()
+                .await
+                .expect("connects");
+            for _ in 0..ROUNDS {
+                let mut subscriber = connected.subscribe("echo").await.expect("binds");
+                drop(next(&mut subscriber).await);
+                drop(subscriber);
+                // Its outcome matters only where the endpoint was refused: nobody reads there.
+                let publisher = connected.publisher();
+                let message = OutgoingMessage::new("echo", b"job").with_headers(HeaderMap::new());
+                if let Ok(Err(refused)) =
+                    timeout(Duration::from_millis(100), publisher.publish(message, None)).await
+                {
+                    panic!("the endpoint is free: {}", refused.error());
+                }
+                // The subscription of the next round takes the endpoint over from it.
+                let again = connected.subscribe("echo").await.expect("takes over");
+                drop(again);
+            }
+            connected.shutdown().await.expect("shuts down");
+            sender.abort();
+        }
+    };
+}
+
+a_publisher_takes_the_address_over!(
+    a_publisher_listens_where_a_queue_subscription_closed,
+    ZmqQueue,
+    SocketType::Push
+);
+a_publisher_takes_the_address_over!(
+    a_publisher_listens_where_a_fanout_subscription_closed,
+    ZmqFanout,
+    SocketType::Pub
+);
 
 /// The body of an answer of the responder that stays open.
 const KEPT: &[u8] = b"kept";

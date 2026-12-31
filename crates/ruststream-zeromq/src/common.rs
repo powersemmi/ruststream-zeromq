@@ -66,6 +66,9 @@ pub(crate) struct Closer {
 impl Closer {
     pub(crate) fn close(&self, socket: Socket) {
         let endpoint = Arc::clone(&self.endpoint);
+        // A PULL and a SUB hold nothing for their peers: a peer that never closes its side uses up
+        // their time too, and nothing is lost by it.
+        let delivers = socket.socket_type() == SocketType::Router;
         self.tracked.spawn_on(
             async move {
                 let started = Instant::now();
@@ -75,7 +78,7 @@ impl Closer {
                 // The client answers a close that ran out of its linger as it answers one that
                 // delivered everything. It ends early once there is nothing left to deliver, so
                 // the time tells the two apart.
-                if started.elapsed() >= CLOSE_LINGER {
+                if delivers && started.elapsed() >= CLOSE_LINGER {
                     tracing::warn!(
                         %endpoint,
                         "a socket was closed at its time limit: what its peers had not taken by \
@@ -363,6 +366,14 @@ impl Lifecycle {
         }
     }
 
+    /// Waits for the sockets being closed, before a socket of this broker listens on the endpoint.
+    /// Refuses a broker that has shut down in the meantime: the stop waits for the same sockets, and
+    /// a caller that gave up would otherwise take the address it has just left free.
+    async fn endpoint_free(&self) -> Result<(), ZmqError> {
+        self.sockets_closed().await;
+        self.ensure_open().map(drop)
+    }
+
     /// Turns true when the broker shuts down.
     pub(crate) fn closing(&self) -> watch::Receiver<bool> {
         self.closing.subscribe()
@@ -461,7 +472,7 @@ impl Lifecycle {
             return Err(endpoint_taken(subscription, &held.subscription));
         }
         release().await;
-        self.sockets_closed().await;
+        self.endpoint_free().await?;
         // A publisher that attached while the endpoint was free listens on it itself: on a fixed
         // port the bind below would find the address taken, and on port zero the publisher would
         // keep sending to its own listener, which nothing reads.
@@ -589,8 +600,10 @@ impl Lifecycle {
 
     /// Attaches a sending socket to `target`, a place [`send_target`](Self::send_target) named.
     ///
-    /// A dial to a name nobody knows yet is repeated until `deadline`, and fails there with a
-    /// [`ZmqError::Send`] under the address, for the publisher to put the message's name on.
+    /// A socket that listens waits for a closed subscription to let the address go, as the next
+    /// subscription does. A dial to a name nobody knows yet is repeated until `deadline`, and fails
+    /// there with a [`ZmqError::Send`] under the address, for the publisher to put the message's
+    /// name on.
     pub(crate) async fn attach_to(
         &self,
         socket: &Socket,
@@ -598,15 +611,18 @@ impl Lifecycle {
         deadline: Instant,
     ) -> Result<Attachment, ZmqError> {
         Ok(match &target {
-            SendTarget::Listen(address) => Attachment {
-                local: None,
-                listening: Some(
-                    socket
-                        .bind(*address)
-                        .await
-                        .map_err(|e| dial::refused(address, e))?,
-                ),
-            },
+            SendTarget::Listen(address) => {
+                self.endpoint_free().await?;
+                Attachment {
+                    local: None,
+                    listening: Some(
+                        socket
+                            .bind(*address)
+                            .await
+                            .map_err(|e| dial::refused(address, e))?,
+                    ),
+                }
+            }
             SendTarget::Dial(address) => {
                 dial::caller(socket, address, Some(deadline), self.closing())
                     .await
