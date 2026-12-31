@@ -12,7 +12,7 @@ import TabItem from '@theme/TabItem';
 A responder answers at the `reply-to` address the ROUTER stamps on each request, through the `ToRequester` transform.
 
 A responder is an ordinary reply handler on a [`ZmqRpc`](../broker/zmq-rpc.md) subscription.
-Its ROUTER socket reads the identity of the peer behind each request and stamps the request with a [`reply-to`](../wire/identity.md) header that addresses that peer, `zmq-reply:` and the identity in hex.
+Its ROUTER socket reads the identity of the peer behind each request and stamps the request with a [`reply-to`](../wire/identity.md) header that addresses that peer.
 The reply publisher routes an answer to such an address only.
 It refuses any other name with [`ZmqError::Send`](../broker/errors.md), so an answer that misses its address fails where it is sent.
 
@@ -88,6 +88,7 @@ A responder retries through a queue of its own service.
 The mount names it with `.out_retry(copies).to("greeter.retry")`, where `copies` is a token of a [bound](../broker/endpoint/bind.md) [`ZmqQueue`](../broker/zmq-queue.md) and `greeter.retry` is a subscription on that queue.
 A second handler takes the copy there and answers through a token of the `ZmqRpc`, with `ToRequester`.
 The copy keeps the request's `reply-to` and `correlation-id`, so the requester matches the answer to its request.
+The copy is answered by the replica that took the request: in another one, or after a restart, publishing the answer returns [`ZmqError::Send`](../broker/errors.md).
 
 ZeroMQ acknowledges nothing, so a plain `retry()` makes a copy only under `max_attempts`, and `retry_after` makes one either way.
 The queue takes an [envelope](../wire/envelopes.md) that carries headers, as the default `Frames` does.

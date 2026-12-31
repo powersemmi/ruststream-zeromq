@@ -895,6 +895,9 @@ impl PeerWatch {
     }
 }
 
+/// Why an answer addressed by another responder socket's number is refused.
+pub(crate) const OTHER_SOCKET: &str = "the request came through another responder socket";
+
 /// Why a send did not leave, before it is reported against the name it carried.
 #[derive(Debug)]
 pub(crate) enum SendFailure {
@@ -902,6 +905,9 @@ pub(crate) enum SendFailure {
     NoPeer(Message),
     /// The queue of the peer an answer goes to stayed full. The client handed the frames back.
     Unread(Message),
+    /// The request an answer is for came through another responder socket. The frames were not
+    /// sent.
+    OtherSocket(Message),
     /// The socket is closed.
     Closed,
     /// The socket refused the message for another reason.
@@ -916,6 +922,7 @@ impl SendFailure {
                 "the requester does not read its answers: its queue is full".to_owned(),
                 Some(frames),
             ),
+            Self::OtherSocket(frames) => (OTHER_SOCKET.to_owned(), Some(frames)),
             Self::Closed => ("the socket is closed".to_owned(), None),
             Self::Wire(reason) => (reason, None),
         };
