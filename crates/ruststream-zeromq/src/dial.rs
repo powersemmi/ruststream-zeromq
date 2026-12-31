@@ -15,7 +15,7 @@ use std::time::Duration;
 use omq_tokio::{Error, MonitorEvent, MonitorRecvError, MonitorStream, Options, Socket};
 use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::error::{ZmqError, box_err};
 
@@ -72,13 +72,10 @@ pub(crate) async fn shutdown(mut closing: watch::Receiver<bool>) {
     let _ = closing.wait_for(|closed| *closed).await;
 }
 
-/// How often a responder looks at a connection that is up. The client's events report its end at
-/// once, so the look is only for one that was missed, and a quiet responder wakes this often.
-const LOOK: Duration = Duration::from_secs(1);
-
-/// How old a dial that shows no connection has to be before it is taken to be over, where nothing
-/// has said so. The client lists a connection only after its handshake, so a dial is left the time
-/// the client gives a handshake, and a second more for the connect.
+/// How old a dial that shows no connection, with none of an earlier one listed, has to be before it
+/// is taken to be over, where nothing has said so. The client lists a connection only after its
+/// handshake, so a dial is left the time the client gives a handshake, and a second more for the
+/// connect.
 fn handshake_over() -> Duration {
     let handshake = Options::default().handshake_timeout;
     handshake.map_or(Duration::MAX, |time| {
@@ -91,38 +88,55 @@ fn handshake_over() -> Duration {
 struct Kept {
     socket: Socket,
     address: String,
-    /// Wakes the watch before its time, and reports the end of a dial that never connected.
+    /// Reports the end of a dial that never connected.
     events: MonitorStream,
 }
 
 impl Kept {
-    /// Waits until the dial just made has left no connection. `false` once the socket is closed.
+    /// Waits until the dial just made has left no live connection. `false` once the socket is
+    /// closed.
+    ///
+    /// A connection that has ended stays listed while the requests it brought are read. It is
+    /// nobody's connection any more, so the next one is dialed beside it.
     async fn lost(&mut self) -> bool {
         let dialed = Instant::now();
         let over = handshake_over();
         let mut up = false;
         loop {
-            let pause = if up { LOOK } else { RECONNECT };
-            match timeout(pause, self.events.recv()).await {
-                // The client says the dial is over: a refused connect, a handshake that failed,
-                // or a connection that broke.
-                Ok(Ok(
-                    MonitorEvent::ConnectStopped { .. }
-                    | MonitorEvent::HandshakeFailed { .. }
-                    | MonitorEvent::Disconnected { .. },
-                )) => return true,
-                Ok(Err(MonitorRecvError::Closed)) => return false,
-                _ => {}
-            }
+            // Taken before the list, so that no change of it goes unheard: the client moves it
+            // when a connection is listed, when one ends and when one leaves the list.
+            let seen = self.socket.connections_generation();
             let Ok(peers) = self.socket.connections().await else {
                 return false;
             };
-            // One that has ended stays listed while requests it brought wait for room in the receive
-            // queue. Giving it up then would lose them, so it counts until the client lets it go.
-            if !peers.is_empty() {
+            // Only a silent dial with nothing listed is given up by its age: the redial can
+            // cancel it there without dropping anybody's requests.
+            let timed = !up && peers.is_empty();
+            if peers.iter().any(|peer| !peer.ended) {
                 up = true;
-            } else if up || dialed.elapsed() >= over {
+            } else if up || (timed && dialed.elapsed() >= over) {
                 return true;
+            }
+            tokio::select! {
+                changed = self.socket.connections_changed(seen) => if changed.is_err() {
+                    return false;
+                },
+                event = self.events.recv() => match event {
+                    // The client says the dial is over: a refused connect or a handshake that
+                    // failed.
+                    Ok(
+                        MonitorEvent::ConnectStopped { .. } | MonitorEvent::HandshakeFailed { .. },
+                    ) => return true,
+                    // One that may be gone again before the next list. The client's actor marks a
+                    // connection ready, which lists it, before it publishes this, and answers no
+                    // query in between: a list asked after it has the connection, or it has gone.
+                    Ok(MonitorEvent::HandshakeSucceeded { .. }) => up = true,
+                    Err(MonitorRecvError::Closed) => return false,
+                    // `Disconnected` among the rest: it comes when the last request of a
+                    // connection has been read, which may be long after the next one is up.
+                    _ => {}
+                },
+                () = sleep(over.saturating_sub(dialed.elapsed())), if timed => {}
             }
         }
     }
@@ -131,10 +145,18 @@ impl Kept {
     async fn redial(mut self) {
         while self.lost().await {
             sleep(RECONNECT).await;
-            // Gives up whatever is left of the last dial, so there are never two connections. What
-            // was said about that one goes with the old reader: read after the next dial, it would
-            // cut that one off.
-            let _ = self.socket.disconnect(self.address.as_str()).await;
+            let Ok(peers) = self.socket.connections().await else {
+                return;
+            };
+            // With nothing listed the last dial may still hang, and is given up so that there are
+            // never two. A connection that is listed is left to be read out: a disconnect would
+            // drop its requests. Only a dial that outlasted the client's own handshake deadline
+            // could connect between this look and the disconnect; it is cut, and dialed anew.
+            if peers.is_empty() {
+                let _ = self.socket.disconnect(self.address.as_str()).await;
+            }
+            // What was said about the last dial goes with the old reader: read after the next
+            // dial, it would end the watch of that one.
             self.events = self.socket.monitor();
             let attempt = || connect(&self.socket, &self.address);
             // At the client's own pace, and as silent as its redials.
@@ -379,6 +401,7 @@ mod tests {
     use std::io;
     use std::sync::atomic::AtomicUsize;
 
+    use omq_tokio::options::ReconnectPolicy;
     use omq_tokio::{Context, Message, SocketType};
     use tokio::sync::mpsc;
     use tokio::task::yield_now;
@@ -453,11 +476,91 @@ mod tests {
         socket.connect(bound).await.expect("accepted");
         let watch = tokio::spawn(async move { kept.lost().await });
         socket.wait_connected(1, HUNG).await.expect("connects");
-        // Past the watch's next look, which is what tells it that the connection was up.
+        // Time for the watch to see that the connection is up.
         sleep(RECONNECT * 3).await;
         peer.close().await.expect("leaves");
         let lost = timeout(handshake_over() / 2, watch).await.expect("noticed");
         assert!(lost.expect("the watch ends"));
+    }
+
+    /// A ROUTER that does not reconnect by itself, as a dialing responder's is made.
+    fn router(context: &Context) -> Socket {
+        let options = Options {
+            reconnect: ReconnectPolicy::Disabled,
+            ..Options::default()
+        };
+        context.socket(SocketType::Router, options)
+    }
+
+    /// Waits until `socket` lists no connection.
+    async fn unlisted(socket: &Socket) {
+        loop {
+            let seen = socket.connections_generation();
+            if socket.connections().await.expect("lists").is_empty() {
+                return;
+            }
+            socket.connections_changed(seen).await.expect("open");
+        }
+    }
+
+    /// A connection that came and went before the watch first looked is known from the event of
+    /// its handshake, so the next dial does not wait for this one's deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_gone_before_the_first_look_is_noticed() {
+        let context = Context::current();
+        let peer = context.socket(SocketType::Dealer, Options::default());
+        let bound = peer.bind("tcp://127.0.0.1:0").await.expect("binds");
+        let socket = router(&context);
+        let mut kept = Kept {
+            events: socket.monitor(),
+            address: bound.to_string(),
+            socket: socket.clone(),
+        };
+        socket.connect(bound).await.expect("accepted");
+        socket.wait_connected(1, HUNG).await.expect("connects");
+        peer.close().await.expect("leaves");
+        timeout(HUNG, unlisted(&socket)).await.expect("gone");
+        let lost = timeout(handshake_over() / 2, kept.lost())
+            .await
+            .expect("noticed");
+        assert!(lost);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_requester_that_leaves_and_returns_is_dialed_once_each_time() {
+        let context = Context::current();
+        let socket = router(&context);
+        let mut peer = context.socket(SocketType::Dealer, Options::default());
+        let at = peer
+            .bind("tcp://127.0.0.1:0")
+            .await
+            .expect("binds")
+            .to_string();
+        let (_closed, closing) = watch::channel(false);
+        let (_dialing, _first) = responder(&socket, &at, closing);
+        for round in 0..5 {
+            timeout(HUNG, peer.send(Message::from("ask")))
+                .await
+                .expect("dialed")
+                .expect("sends");
+            timeout(HUNG, socket.recv())
+                .await
+                .expect("arrives")
+                .expect("receives");
+            // Past the pause and the handshake of a second dial that a wrong watch would make.
+            sleep(RECONNECT * 5).await;
+            let listed = socket.connections().await.expect("lists");
+            assert_eq!(listed.len(), 1, "round {round}: {listed:?}");
+            peer.close_with_linger(Some(HUNG)).await.expect("leaves");
+            peer = context.socket(SocketType::Dealer, Options::default());
+            timeout(HUNG, async {
+                while peer.bind(at.as_str()).await.is_err() {
+                    yield_now().await;
+                }
+            })
+            .await
+            .expect("the address is free again");
+        }
     }
 
     /// Dials a name that never appears, reporting each lookup.
