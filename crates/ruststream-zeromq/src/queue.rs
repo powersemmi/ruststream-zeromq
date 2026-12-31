@@ -871,6 +871,11 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
                     msg,
                 ));
             }
+            // A stop that came while the socket attached has closed it, or never will: asked
+            // again while the message is still whole.
+            if let Err(closed) = lifecycle.ensure_open() {
+                return Err(PublishMessageError::with_message(closed, msg));
+            }
             self.push.get().expect("the attach installs the socket")
         };
         // Checked per message because the name is per message: a slot names it at the call site
