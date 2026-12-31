@@ -23,6 +23,7 @@ A publisher that reaches a subscription of the same service is not waited for: n
 A publisher that listened on the endpoint before the subscription opened still delivers to the peers that dialed it.
 One still held at the shutdown drops what it had queued for the subscription once that has closed.
 One already dropped keeps it, so when peers that dialed it are connected and only the closed subscription has something queued, the shutdown may wait its five seconds for nothing.
+The same holds for either when the code that calls `shutdown` still has the subscription open and does not read it.
 
 The shutdown returns once the sockets of its dropped subscriptions and publishers have let their addresses go, so the next broker binds them at once.
 A queue or a fan-out subscription still open at that moment keeps its address until it is dropped.
