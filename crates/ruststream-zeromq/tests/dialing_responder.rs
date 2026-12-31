@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use futures::StreamExt;
 use omq_tokio::{ConnectionStatus, Context as Zmq, Message, Options, Socket, SocketType};
 use ruststream::{
@@ -30,10 +31,16 @@ async fn responder(address: &str) -> (ConnectedZmqRpc, ZmqRpcSubscriber) {
 
 /// A requester of another stack that binds, where the responder dials.
 async fn requester(address: &str) -> Socket {
-    let socket = Zmq::current().socket(
-        SocketType::Dealer,
-        Options::default().linger(Duration::ZERO),
-    );
+    requester_named(address, None).await
+}
+
+/// As [`requester`], declaring `name`; the responder numbers one that declares none.
+async fn requester_named(address: &str, name: Option<&'static str>) -> Socket {
+    let mut options = Options::default().linger(Duration::ZERO);
+    if let Some(name) = name {
+        options = options.identity(Bytes::from_static(name.as_bytes()));
+    }
+    let socket = Zmq::current().socket(SocketType::Dealer, options);
     socket.bind(address).await.expect("binds");
     socket
 }
@@ -341,13 +348,11 @@ async fn a_redial_keeps_the_requests_of_a_requester_that_has_gone() {
     assert_eq!(got(&second).await, b"served");
 }
 
-/// While the requests of a requester that has gone are still being read, the next one at its
-/// address is already served, on a connection that outlives the end of the old one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_next_requester_is_served_while_the_requests_of_the_last_are_read() {
+/// The requests of a requester that leaves are read while the next one at its address asks.
+async fn served_while_the_last_ones_requests_are_read(name: Option<&'static str>) {
     const REQUESTS: usize = 500;
     let address = address();
-    let first = requester(&address).await;
+    let first = requester_named(&address, name).await;
     let connected = ZmqRpc::new(ZmqEndpoint::connect(address.as_str()))
         .read_ahead(NonZeroUsize::new(8).expect("not zero"))
         .connect()
@@ -377,12 +382,21 @@ async fn the_next_requester_is_served_while_the_requests_of_the_last_are_read() 
             .expect("a request");
         if request.payload() == b"second" {
             let to = request.headers().reply_to().expect("an address").to_owned();
-            // The one that left still has requests here, and an answer to it is accepted: it
-            // reaches nobody, the next one included.
-            let to_first = to_first.as_deref().expect("read before");
-            assert_eq!(answered(&connected, to_first, b"for nobody").await, None);
-            assert_eq!(answered(&connected, &to, b"served").await, None);
             let socket: &Socket = second.as_ref().expect("bound");
+            // The one that left still has requests here.
+            let to_first = to_first.as_deref().expect("read before");
+            let late = answered(&connected, to_first, b"for the first").await;
+            if name.is_some() {
+                // Under its name it is the one that came back.
+                assert_eq!(late, None);
+                assert_eq!(got(socket).await, b"for the first");
+            } else {
+                assert!(
+                    late.is_some_and(|why| why.contains("no route to peer")),
+                    "an answer for the one that left was accepted"
+                );
+            }
+            assert_eq!(answered(&connected, &to, b"served").await, None);
             assert_eq!(got(socket).await, b"served");
             served_after = Some(handled);
             continue;
@@ -390,7 +404,7 @@ async fn the_next_requester_is_served_while_the_requests_of_the_last_are_read() 
         handled += 1;
         to_first = Some(request.headers().reply_to().expect("an address").to_owned());
         if second.is_none() && leaving.is_finished() {
-            let socket = requester(&address).await;
+            let socket = requester_named(&address, name).await;
             let asking = socket.clone();
             tokio::spawn(async move {
                 let request = Message::multipart(["greeter", "correlation-id: ask-2", "second"]);
@@ -422,4 +436,18 @@ async fn the_next_requester_is_served_while_the_requests_of_the_last_are_read() 
     let to = asked(&second, &mut requests).await;
     assert_eq!(answered(&connected, &to, b"still").await, None);
     assert_eq!(got(&second).await, b"still");
+}
+
+/// While the requests of a requester that has gone are still being read, the next one at its
+/// address is served, on a connection that outlives the end of the old one, and an answer to the
+/// old one is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_requester_is_served_while_the_requests_of_the_last_are_read() {
+    served_while_the_last_ones_requests_are_read(None).await;
+}
+
+/// One that comes back under the name it had is answered, to its old requests too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_requester_that_comes_back_under_its_name_is_answered() {
+    served_while_the_last_ones_requests_are_read(Some("desk")).await;
 }
