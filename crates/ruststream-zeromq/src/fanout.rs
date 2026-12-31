@@ -60,7 +60,7 @@ pub mod prelude {
 }
 
 use std::fmt;
-use std::future::{Future, ready};
+use std::future::Future;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -80,7 +80,7 @@ use tokio::time::Instant;
 use crate::bindings::{self, SocketPair};
 use crate::common::{
     Attached, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Outlet, OwnListener, PEER_WINDOW,
-    PublisherSlot, Sender, SharedLifecycle, dials_the_sender, send,
+    PublisherSlot, Receiving, Sender, SharedLifecycle, dials_the_sender, send,
 };
 use crate::endpoint::{Bind, Connect, Endpoint, EndpointRole, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frames, Opens, Pattern};
@@ -434,7 +434,10 @@ impl<Role, Env: Envelope> ConnectedZmqFanout<Role, Env> {
         let (socket, held) = self
             .lifecycle
             .on_runtime(async move {
-                let socket = lifecycle.socket(SocketType::Sub, read_ahead);
+                let socket = Receiving::new(
+                    lifecycle.socket(SocketType::Sub, read_ahead),
+                    Some(lifecycle.closer()),
+                );
                 // The name frame doubles as the subscription prefix; filtering happens on the
                 // publisher side, per the protocol. Subscribed before the socket attaches, so the
                 // first peer receives the filter in its handshake.
@@ -442,7 +445,9 @@ impl<Role, Env: Envelope> ConnectedZmqFanout<Role, Env> {
                     .subscribe(subscription.clone().into_bytes())
                     .await
                     .map_err(|e| ZmqError::Receive(e.to_string()))?;
-                let held = lifecycle.attach_receiver(&socket, &subscription).await?;
+                let held = lifecycle
+                    .attach_receiver(&socket, &subscription, async || {})
+                    .await?;
                 Ok((socket, held))
             })
             .await?;
@@ -464,9 +469,13 @@ impl<Role: EndpointRole, Env: Envelope> ConnectedBroker for ConnectedZmqFanout<R
     type Error = ZmqError;
     type Closed = ();
 
-    fn shutdown(self) -> impl Future<Output = Result<(), Self::Error>> {
+    /// Closes the connection, and returns once the sockets of the subscriptions already dropped
+    /// have let their addresses go, so the next broker binds them at once. A fan-out subscription
+    /// still open keeps its address until it is dropped. The wait is bounded.
+    async fn shutdown(self) -> Result<(), Self::Error> {
         self.lifecycle.close();
-        ready(Ok(()))
+        self.lifecycle.sockets_closed().await;
+        Ok(())
     }
 }
 
@@ -483,6 +492,8 @@ impl<Env: Envelope> Subscribe for ConnectedZmqFanout<Bind, Env> {
     /// filter before its first send, so the first copy it publishes is not dropped.
     type Copies = AddressedCopies;
 
+    /// Opens the subscription. Dropping it closes its socket, and the next one on the endpoint
+    /// binds as soon as that socket has let the address go.
     async fn subscribe(&self, name: &str) -> Result<Self::Subscriber, Self::Error> {
         self.open(name).await
     }
@@ -500,6 +511,7 @@ impl<Env: Envelope> Subscribe for ConnectedZmqFanout<Connect, Env> {
     /// subscription opens.
     type Copies = NamedCopies;
 
+    /// Opens the subscription. Dropping it closes its socket.
     async fn subscribe(&self, name: &str) -> Result<Self::Subscriber, Self::Error> {
         self.open(name).await
     }
