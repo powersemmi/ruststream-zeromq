@@ -2,8 +2,6 @@
 //! it to whoever binds next.
 
 use std::pin::pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,8 +16,8 @@ use ruststream_zeromq::{
     ConnectedZmqRpc, ZmqEndpoint, ZmqFanout, ZmqQueue, ZmqRequest, ZmqRpc, ZmqRpcPublisher,
     ZmqRpcSubscriber,
 };
-use tokio::runtime::Builder;
-use tokio::sync::oneshot;
+use tokio::runtime::{Builder, Handle};
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -32,8 +30,9 @@ const GUARD: Duration = Duration::from_secs(10);
 /// How long a close may take for a requester that does not read, and a little more.
 const BOUND: Duration = Duration::from_secs(8);
 
-/// How long nothing has to arrive before everything that will has.
-const SILENCE: Duration = Duration::from_secs(2);
+/// How long an answer has stood before its requester's queue counts as full. An answer is given
+/// five seconds to find room, so it is still waiting when the test goes on.
+const STANDING: Duration = Duration::from_secs(1);
 
 /// A large answer.
 const LARGE: usize = 8 * 1024 * 1024;
@@ -102,14 +101,46 @@ async fn received(dealer: &Socket) -> Message {
         .expect("receives")
 }
 
-/// Reads until the dealer has been quiet for a while, counting what it got into `count`.
-fn drain(dealer: Socket, count: Arc<AtomicUsize>) -> JoinHandle<Socket> {
-    tokio::spawn(async move {
-        while let Ok(Ok(_)) = timeout(SILENCE, dealer.recv()).await {
-            count.fetch_add(1, Ordering::Relaxed);
+/// Reads what `dealer` receives, counting it, until it is told to stop.
+fn drain(dealer: Socket) -> (watch::Receiver<usize>, JoinHandle<()>) {
+    let (count, counted) = watch::channel(0);
+    let reading = tokio::spawn(async move {
+        while dealer.recv().await.is_ok() {
+            count.send_modify(|count| *count += 1);
         }
-        dealer
+    });
+    (counted, reading)
+}
+
+/// How many have arrived once `taken` have, or once it is clear they will not.
+async fn arrived(count: &mut watch::Receiver<usize>, taken: usize) -> usize {
+    // Running out of the guard is what a lost answer looks like: the count below says so.
+    let _ = timeout(GUARD, count.wait_for(|count| *count >= taken)).await;
+    *count.borrow()
+}
+
+/// The body of the answer a reopened responder sends.
+const AFTER: &[u8] = b"after";
+
+/// Reads answers up to [`AFTER`] and counts those before it. A requester reaches the reopened
+/// responder only once it has read the closed socket to its end, so no answer of that one can
+/// come later.
+fn drain_until_after(dealer: Socket) -> JoinHandle<usize> {
+    tokio::spawn(async move {
+        let mut before = 0;
+        while received(&dealer).await.part_slice(2) != Some(AFTER) {
+            before += 1;
+        }
+        before
     })
+}
+
+/// Has the reopened responder answer [`AFTER`] to the first request that reaches it.
+async fn answers_after(publisher: &ZmqRpcPublisher, subscriber: &mut ZmqRpcSubscriber) {
+    let to = reply_to(&next(subscriber).await);
+    answer(publisher, &to, Bytes::from_static(AFTER))
+        .await
+        .expect("taken");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -227,23 +258,20 @@ async fn answers_taken_before_a_reopening_arrive() {
     let requester = dealer(&address, Options::default()).await;
     let to = asked(&requester, &mut subscriber).await;
     let publisher = connected.publisher();
-    let count = Arc::new(AtomicUsize::new(0));
     // It keeps asking while it reads: what it sends to a closing socket is lost, what it was
     // answered is not.
     let asking = keeps_asking(requester.clone());
-    let reading = drain(requester, Arc::clone(&count));
+    let reading = drain_until_after(requester.clone());
 
     let taken = answer_many(&publisher, &to).await;
     drop(subscriber);
-    let second = connected.subscribe("echo").await.expect("opens again");
+    let mut second = connected.subscribe("echo").await.expect("opens again");
+    answers_after(&publisher, &mut second).await;
 
-    let requester = reading.await.expect("reads");
+    let got = reading.await.expect("reads");
     asking.abort();
-    println!(
-        "reopening: taken {taken}, arrived {}",
-        count.load(Ordering::Relaxed)
-    );
-    assert_eq!(count.load(Ordering::Relaxed), taken);
+    println!("reopening: taken {taken}, arrived {got}");
+    assert_eq!(got, taken);
     drop(second);
     release(requester).await;
     connected.shutdown().await.expect("shuts down");
@@ -257,9 +285,8 @@ async fn answers_taken_before_a_shutdown_arrive() {
     let requester = dealer(&address, Options::default()).await;
     // Queued until the responder below binds.
     requester.send(request()).await.expect("sends");
-    let count = Arc::new(AtomicUsize::new(0));
     let sending = keeps_asking(requester.clone());
-    let reading = drain(requester, Arc::clone(&count));
+    let (mut count, reading) = drain(requester.clone());
     let asking = address.clone();
     let responder = thread::spawn(move || {
         let runtime = Builder::new_multi_thread()
@@ -283,41 +310,60 @@ async fn answers_taken_before_a_shutdown_arrive() {
     let taken = tokio::task::spawn_blocking(move || responder.join().expect("the responder"))
         .await
         .expect("joins");
-    let requester = reading.await.expect("reads");
+    let got = arrived(&mut count, taken).await;
     sending.abort();
-    println!(
-        "shutdown: taken {taken}, arrived {}",
-        count.load(Ordering::Relaxed)
-    );
-    assert_eq!(count.load(Ordering::Relaxed), taken);
+    reading.abort();
+    println!("shutdown: taken {taken}, arrived {got}");
+    assert_eq!(got, taken);
     release(requester).await;
 }
 
-/// A requester with a queue of one message that has read nothing, and the address of its answers.
+/// A requester with a queue of one message that reads nothing, with its queue full.
+struct Unread {
+    requester: Socket,
+    /// The answers that left.
+    taken: usize,
+    /// The answer waiting for room. Room may still appear, as the transport takes more late.
+    standing: JoinHandle<Result<(), String>>,
+}
+
+/// Answers a requester that reads nothing until an answer stands.
 async fn unread(
     address: &str,
     connected: &ConnectedZmqRpc,
     subscriber: &mut ZmqRpcSubscriber,
-) -> (Socket, String, usize) {
+) -> Unread {
     let requester = dealer(address, Options::default().recv_hwm(1)).await;
     let to = asked(&requester, subscriber).await;
     let publisher = connected.publisher();
     let body = Bytes::from(vec![1; 64 * 1024]);
-    let mut taken = 0;
-    timeout(GUARD, async {
-        while timeout(
-            Duration::from_millis(300),
-            answer(&publisher, &to, body.clone()),
-        )
-        .await
-        .is_ok()
-        {
+    let (taken, standing) = timeout(GUARD, async {
+        let mut taken = 0;
+        loop {
+            let (publisher, to, body) = (publisher.clone(), to.clone(), body.clone());
+            let mut next = tokio::spawn(async move { answer(&publisher, &to, body).await });
+            let Ok(ended) = timeout(STANDING, &mut next).await else {
+                break (taken, next);
+            };
+            ended.expect("joins").expect("there is room");
             taken += 1;
         }
     })
     .await
     .expect("the queue fills");
-    (requester, to, taken)
+    Unread {
+        requester,
+        taken,
+        standing,
+    }
+}
+
+/// The answer that stood, once it has ended: sent after all, or refused.
+async fn ended(standing: JoinHandle<Result<(), String>>) -> Result<(), String> {
+    timeout(GUARD, standing)
+        .await
+        .expect("the waiting answer ends")
+        .expect("joins")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -325,32 +371,26 @@ async fn an_answer_waiting_for_a_slow_requester_is_sent_or_refused() {
     let address = address();
     let connected = bound_rpc(&address).await;
     let mut subscriber = connected.subscribe("echo").await.expect("opens");
-    let (requester, to, mut taken) = unread(&address, &connected, &mut subscriber).await;
-    let publisher = connected.publisher();
-    let standing =
-        tokio::spawn(async move { answer(&publisher, &to, Bytes::from(vec![2; 64 * 1024])).await });
-    // The answer is standing on the full queue, not finished.
-    sleep(Duration::from_millis(200)).await;
-    assert!(!standing.is_finished(), "the queue has room");
+    let Unread {
+        requester,
+        mut taken,
+        standing,
+    } = unread(&address, &connected, &mut subscriber).await;
 
     drop(subscriber);
-    let count = Arc::new(AtomicUsize::new(0));
-    let reading = drain(requester, Arc::clone(&count));
-    let second = connected.subscribe("echo").await.expect("opens again");
-    let ended = timeout(GUARD, standing)
-        .await
-        .expect("the waiting answer ends")
-        .expect("joins");
+    let reading = drain_until_after(requester.clone());
+    let mut second = connected.subscribe("echo").await.expect("opens again");
+    let ended = ended(standing).await;
     println!("waiting answer: {ended:?}");
     if ended.is_ok() {
         taken += 1;
     }
-    let requester = reading.await.expect("reads");
-    println!(
-        "slow: taken {taken}, arrived {}",
-        count.load(Ordering::Relaxed)
-    );
-    assert_eq!(count.load(Ordering::Relaxed), taken);
+    let asking = keeps_asking(requester.clone());
+    answers_after(&connected.publisher(), &mut second).await;
+    let got = reading.await.expect("reads");
+    asking.abort();
+    println!("slow: taken {taken}, arrived {got}");
+    assert_eq!(got, taken);
     drop(second);
     release(requester).await;
     connected.shutdown().await.expect("shuts down");
@@ -361,13 +401,7 @@ async fn a_requester_that_never_reads_holds_neither_a_reopening_nor_a_stop_for_l
     let address = address();
     let connected = bound_rpc(&address).await;
     let mut subscriber = connected.subscribe("echo").await.expect("opens");
-    let (requester, to, _) = unread(&address, &connected, &mut subscriber).await;
-    let publisher = connected.publisher();
-    let waiting =
-        tokio::spawn(async move { answer(&publisher, &to, Bytes::from(vec![2; 64 * 1024])).await });
-    // The answer is standing on the full queue, not finished.
-    sleep(Duration::from_millis(200)).await;
-    assert!(!waiting.is_finished(), "the queue has room");
+    let first = unread(&address, &connected, &mut subscriber).await;
     drop(subscriber);
 
     let started = Instant::now();
@@ -376,21 +410,19 @@ async fn a_requester_that_never_reads_holds_neither_a_reopening_nor_a_stop_for_l
         .expect("the reopening is bounded")
         .expect("opens again");
     assert!(started.elapsed() < BOUND, "{:?}", started.elapsed());
-    timeout(GUARD, waiting)
-        .await
-        .expect("the waiting answer ends")
-        .expect("joins")
-        .expect_err("it was not sent, and it cannot be");
+    // Whether it left while the socket closed is the other test's subject.
+    let _sent_or_refused = ended(first.standing).await;
 
-    let (other, _, _) = unread(&address, &connected, &mut second).await;
+    let other = unread(&address, &connected, &mut second).await;
     let started = Instant::now();
     timeout(GUARD, connected.shutdown())
         .await
         .expect("the stop is bounded")
         .expect("shuts down");
     assert!(started.elapsed() < BOUND, "{:?}", started.elapsed());
+    let _sent_or_refused = ended(other.standing).await;
     drop(second);
-    drop((requester, other));
+    drop((first.requester, other.requester));
 }
 
 /// A raw sending socket that dials `address` and sends `message` until it is told to stop.
@@ -576,16 +608,21 @@ async fn answers_dropped_at_the_limit_are_logged() {
     let address = address();
     let connected = bound_rpc(&address).await;
     let mut subscriber = connected.subscribe("echo").await.expect("opens");
-    let (requester, _, _) = unread(&address, &connected, &mut subscriber).await;
+    // Some thousand answers wait in the socket's queue, far more than the transport takes late.
+    let unread = unread(&address, &connected, &mut subscriber).await;
     drop(subscriber);
-    let second = connected.subscribe("echo").await.expect("opens again");
+    let second = timeout(GUARD, connected.subscribe("echo"))
+        .await
+        .expect("the reopening is bounded")
+        .expect("opens again");
+    let _sent_or_refused = ended(unread.standing).await;
 
     let lines = lost(&log);
     assert_eq!(lines.len(), 1, "{:?}", log.lines());
     assert!(lines[0].contains(&address), "{lines:?}");
     drop(second);
     connected.shutdown().await.expect("shuts down");
-    drop(requester);
+    drop(unread.requester);
 }
 
 #[tokio::test]
@@ -597,13 +634,12 @@ async fn a_close_that_delivers_everything_is_not_logged() {
     let requester = dealer(&address, Options::default()).await;
     let to = asked(&requester, &mut subscriber).await;
     let publisher = connected.publisher();
-    let count = Arc::new(AtomicUsize::new(0));
-    let reading = drain(requester, Arc::clone(&count));
+    let (mut count, reading) = drain(requester.clone());
     let taken = answer_many(&publisher, &to).await;
     drop(subscriber);
     drop(connected.subscribe("echo").await.expect("opens again"));
-    let requester = reading.await.expect("reads");
-    assert_eq!(count.load(Ordering::Relaxed), taken);
+    assert_eq!(arrived(&mut count, taken).await, taken);
+    reading.abort();
 
     // A queue and a fan-out, bound and dialing a peer nobody is at.
     let queue = ZmqQueue::new(ZmqEndpoint::bind(crate::loopback::address()))
@@ -637,19 +673,27 @@ async fn a_responder_abandoned_while_opening_does_not_keep_the_address_of_a_stop
     let address = address();
     let connected = bound_rpc(&address).await;
     let publisher = connected.publisher();
+    let tasks = Handle::current().metrics().num_alive_tasks();
     {
         let mut opening = pin!(connected.subscribe("echo"));
         assert!(poll!(opening.as_mut()).is_pending(), "nothing to abandon");
     }
     connected.shutdown().await.expect("shuts down");
-    // Lets the abandoned task finish before the next broker asks for the address.
-    sleep(Duration::from_millis(500)).await;
+    // The abandoned attaching is a task, and so is what a socket it left open runs: both are
+    // gone once the count is back. A socket kept open keeps it up, and the bind below says so.
+    let _ = timeout(GUARD, async {
+        while Handle::current().metrics().num_alive_tasks() > tasks {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
 
     let next = bound_rpc(&address).await;
     drop(next.subscribe("echo").await.expect("the address is free"));
     next.shutdown().await.expect("shuts down");
     drop(publisher);
 }
+
 /// The body of an answer of the responder that stays open.
 const KEPT: &[u8] = b"kept";
 
@@ -734,11 +778,11 @@ async fn a_dialed_responder_opens_again_beside_a_live_one() {
         .expect_err("the first ROUTER is closed");
     assert!(refused.into_message().is_some(), "the message comes back");
 
-    assert_eq!(received_of(&dealer, taken + 2).await, 2);
-    assert!(
-        timeout(SILENCE, dealer.recv()).await.is_err(),
-        "nothing else was taken"
-    );
+    // Behind anything the second ROUTER would have sent for the refused one.
+    answer(&publisher, &to_second, body)
+        .await
+        .expect("the second still answers");
+    assert_eq!(received_of(&dealer, taken + 3).await, 3);
     drop((second, third));
     connected.shutdown().await.expect("shuts down");
     release(dealer).await;
@@ -889,8 +933,9 @@ async fn until_connections(dealer: &Socket, met: impl Fn(&[u64]) -> bool + Send 
 }
 
 /// A subscribe whose caller gave up leaves a ROUTER that counts as closed, so the next responder
-/// takes it away and no request is handed to it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// takes it away and no request is handed to it. On one thread, so that the opening task cannot
+/// finish before its caller gives up.
+#[tokio::test]
 async fn a_dialed_responder_abandoned_while_opening_counts_as_closed() {
     let (dealer, connected) = dialing_to().await;
     {
