@@ -78,8 +78,10 @@ use tokio::time::Instant;
 
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
+#[cfg(not(feature = "testing"))]
+use crate::common::Outlet;
 use crate::common::{
-    Attached, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Outlet, OwnListener, PEER_WINDOW,
+    Attached, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, OwnListener, PEER_WINDOW,
     PublisherSlot, Receiving, Sender, SharedLifecycle, dials_the_sender, send,
 };
 use crate::endpoint::{Bind, Connect, Endpoint, EndpointRole, ZmqEndpoint};
@@ -650,11 +652,17 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
         let sent = match &attached.socket {
             // A PUB socket drops a message no subscriber matches, as the pattern does. A send
             // waits while any subscriber's queue is full, a message nobody matches included.
-            Sender::Socket(outlet) => send(&outlet.socket, attached.waits(), name, frames)
-                .await
-                .map_err(|unsent| {
-                    envelope::hand_back(&self.envelope, Pattern::PubSub, name, headers, unsent)
-                }),
+            Sender::Socket(outlet) => send(
+                &outlet.socket,
+                attached.waits(),
+                lifecycle.stops(),
+                name,
+                frames,
+            )
+            .await
+            .map_err(|unsent| {
+                envelope::hand_back(&self.envelope, Pattern::PubSub, name, headers, unsent)
+            }),
             #[cfg(feature = "testing")]
             Sender::InProcess(bus) => {
                 let pick = if attached.local.get().is_some() {
@@ -736,7 +744,7 @@ async fn attach(lifecycle: &SharedLifecycle, deadline: Instant) -> Result<Attach
         .local
         .map(|listener| listener.subscription.clone());
     let listens = attachment.listening.is_some();
-    let outlet = Outlet::new(socket, attachment.listening, lifecycle.closer());
+    let outlet = lifecycle.outlet(socket, attachment.listening, local.is_some());
     Ok(Attached::new(Sender::Socket(outlet), local, listens, true))
 }
 

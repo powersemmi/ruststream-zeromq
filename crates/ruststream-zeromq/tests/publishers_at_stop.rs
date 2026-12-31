@@ -1,0 +1,606 @@
+//! What a stop does with what the publishers have accepted, and with the publishes still waiting.
+//!
+//! A service that has stopped ends its runtime, so each service here runs on a runtime of its own,
+//! which is dropped right after `shutdown()`: what the stop did not deliver is then lost.
+
+use std::collections::BTreeSet;
+use std::sync::mpsc as std_mpsc;
+use std::thread::{self, sleep as pause};
+use std::time::{Duration, Instant};
+
+use bytes::{Bytes, BytesMut};
+use futures::StreamExt;
+use omq_tokio::{Context as Zmq, Options, Socket, SocketType};
+use ruststream::prelude::*;
+use ruststream::{
+    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Subscribe, Subscriber,
+};
+use ruststream_zeromq::{
+    ConnectedZmqFanout, ConnectedZmqQueue, ZmqEndpoint, ZmqError, ZmqFanout, ZmqQueue,
+};
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{sleep, timeout};
+
+use crate::loopback::address;
+use crate::lost_copy::Warnings;
+
+const SMALL: u64 = 500;
+const LARGE: usize = 8 * 1024 * 1024;
+/// The number of the message that shows the reader is there.
+const WARM: u64 = u64::MAX;
+/// How long nothing new may arrive before what has not arrived counts as lost.
+const QUIET: Duration = Duration::from_secs(3);
+/// How long something is waited for before it is called hung.
+const HUNG: Duration = Duration::from_secs(30);
+/// How long a publisher makes no progress before it is taken to be waiting for room.
+const STALLED: Duration = Duration::from_millis(1500);
+/// What a stop that has nothing to wait for takes at most.
+const AT_ONCE: Duration = Duration::from_secs(1);
+
+fn service_runtime() -> Runtime {
+    Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime")
+}
+
+fn body(number: u64, len: usize) -> BytesMut {
+    let mut body = BytesMut::zeroed(len);
+    body[..8].copy_from_slice(&number.to_be_bytes());
+    body
+}
+
+fn number(payload: &[u8]) -> u64 {
+    u64::from_be_bytes(payload[..8].try_into().expect("a number"))
+}
+
+async fn publish<P>(publisher: &P, name: &str, n: u64, len: usize)
+where
+    P: Publisher<Payload = ruststream::Take>,
+{
+    publisher
+        .publish(OutgoingMessage::produced(name, body(n, len)), None)
+        .await
+        .map_err(|failed| failed.error().to_string())
+        .expect("the publish is accepted");
+}
+
+/// A subscription of another process, on a runtime of its own, reading all the time.
+struct Reader {
+    got: std_mpsc::Receiver<u64>,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Reader {
+    fn start<B>(broker: B, name: &'static str) -> Self
+    where
+        B: Broker + Send + 'static,
+        B::Connected: Subscribe,
+    {
+        let (seen, got) = std_mpsc::channel();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let (ready, open) = std_mpsc::channel();
+        let thread = thread::spawn(move || {
+            service_runtime().block_on(async move {
+                let connected = broker.connect().await.expect("the reader connects");
+                let mut subscriber = connected.subscribe(name).await.expect("subscribes");
+                ready.send(()).expect("the test waits");
+                let read = async {
+                    let mut stream = std::pin::pin!(subscriber.stream());
+                    while let Some(delivery) = stream.next().await {
+                        let delivery = delivery.expect("a delivery");
+                        let _ = seen.send(number(delivery.payload()));
+                    }
+                };
+                tokio::select! {
+                    () = read => {}
+                    _ = stopped => {}
+                }
+            });
+        });
+        open.recv_timeout(HUNG).expect("the reader opens");
+        Self {
+            got,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    /// Everything that arrives until all of `expected` has, or nothing has for [`QUIET`].
+    fn arrived(&self, expected: u64) -> BTreeSet<u64> {
+        let mut got = BTreeSet::new();
+        while (got.len() as u64) < expected {
+            match self.got.recv_timeout(QUIET) {
+                Ok(WARM) => {}
+                Ok(n) => {
+                    got.insert(n);
+                }
+                Err(_) => break,
+            }
+        }
+        got
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Publishes the warm-up message until the reader has it: the connection is up, and a PUB has the
+/// reader's filter.
+// Driven by the `block_on` of its test.
+#[allow(clippy::future_not_send)]
+async fn warm_up<P>(publisher: &P, name: &str, reader: &Reader)
+where
+    P: Publisher<Payload = ruststream::Take>,
+{
+    let started = Instant::now();
+    loop {
+        publish(publisher, name, WARM, 16).await;
+        sleep(Duration::from_millis(50)).await;
+        if reader.got.try_recv().is_ok() {
+            return;
+        }
+        assert!(started.elapsed() < HUNG, "the reader never got a message");
+    }
+}
+
+/// Publishes the load, stops the service and ends its runtime, and answers what arrived.
+fn delivered<B, P>(
+    service: B,
+    publisher_of: fn(&B::Connected) -> P,
+    name: &str,
+    reader: &Reader,
+    warm: bool,
+    keep: bool,
+) -> usize
+where
+    B: Broker,
+    P: Publisher<Payload = ruststream::Take>,
+{
+    let runtime = service_runtime();
+    let held = runtime.block_on(async {
+        let connected = service.connect().await.expect("the service connects");
+        let publisher = publisher_of(&connected);
+        if warm {
+            warm_up(&publisher, name, reader).await;
+        }
+        for n in 0..SMALL {
+            publish(&publisher, name, n, 100).await;
+        }
+        publish(&publisher, name, SMALL, LARGE).await;
+        let held = keep.then_some(publisher);
+        timeout(HUNG, connected.shutdown())
+            .await
+            .expect("the stop ends")
+            .expect("the stop succeeds");
+        held
+    });
+    drop(runtime);
+    drop(held);
+    reader.arrived(SMALL + 1).len()
+}
+
+/// The reader is there and reads; everything a publish accepted arrives, whichever side dials.
+#[test]
+fn a_stop_delivers_what_publishers_accepted_to_a_reader_that_reads() {
+    let mut lost = Vec::new();
+    for keep in [true, false] {
+        for service_binds in [false, true] {
+            let at = address();
+            let (queue, fan);
+            if service_binds {
+                let reader = Reader::start(ZmqQueue::new(ZmqEndpoint::connect(at.clone())), "jobs");
+                queue = delivered(
+                    ZmqQueue::new(ZmqEndpoint::bind(at)),
+                    ConnectedZmqQueue::publisher,
+                    "jobs",
+                    &reader,
+                    true,
+                    keep,
+                );
+                drop(reader);
+                let at = address();
+                let reader =
+                    Reader::start(ZmqFanout::new(ZmqEndpoint::connect(at.clone())), "events");
+                fan = delivered(
+                    ZmqFanout::new(ZmqEndpoint::bind(at)),
+                    ConnectedZmqFanout::publisher,
+                    "events",
+                    &reader,
+                    true,
+                    keep,
+                );
+            } else {
+                let reader = Reader::start(ZmqQueue::new(ZmqEndpoint::bind(at.clone())), "jobs");
+                queue = delivered(
+                    ZmqQueue::new(ZmqEndpoint::connect(at)),
+                    ConnectedZmqQueue::publisher,
+                    "jobs",
+                    &reader,
+                    true,
+                    keep,
+                );
+                drop(reader);
+                let at = address();
+                let reader = Reader::start(ZmqFanout::new(ZmqEndpoint::bind(at.clone())), "events");
+                fan = delivered(
+                    ZmqFanout::new(ZmqEndpoint::connect(at)),
+                    ConnectedZmqFanout::publisher,
+                    "events",
+                    &reader,
+                    true,
+                    keep,
+                );
+            }
+            for (pattern, got) in [("queue", queue), ("fan-out", fan)] {
+                if got as u64 != SMALL + 1 {
+                    lost.push(format!(
+                        "{pattern} service_binds={service_binds} publisher_held={keep}: {got}"
+                    ));
+                }
+            }
+            pause(Duration::from_millis(200));
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "of {} messages arrived: {lost:#?}",
+        SMALL + 1
+    );
+}
+
+/// A queue publisher that stops right after its first publish, before its connection is ready.
+#[test]
+fn a_stop_delivers_what_a_fresh_connection_has_not_sent_yet() {
+    for keep in [true, false] {
+        for _ in 0..5 {
+            let at = address();
+            let reader = Reader::start(ZmqQueue::new(ZmqEndpoint::bind(at.clone())), "jobs");
+            let got = delivered(
+                ZmqQueue::new(ZmqEndpoint::connect(at)),
+                ConnectedZmqQueue::publisher,
+                "jobs",
+                &reader,
+                false,
+                keep,
+            );
+            assert_eq!(got as u64, SMALL + 1, "publisher held: {keep}");
+            pause(Duration::from_millis(100));
+        }
+    }
+}
+
+/// A peer of another process that never reads.
+async fn unread(kind: SocketType, service_binds: bool, at: &str) -> Socket {
+    let socket = Zmq::current().socket(kind, Options::default().recv_hwm(1).linger(Duration::ZERO));
+    if kind == SocketType::Sub {
+        socket.subscribe(Bytes::new()).await.expect("subscribes");
+    }
+    if service_binds {
+        socket.connect(at).await.expect("dials");
+    } else {
+        socket.bind(at).await.expect("binds");
+    }
+    socket
+}
+
+/// Publishes large messages until one waits for room, and leaves none waiting.
+async fn fill<P>(publisher: &P, name: &str, case: &str)
+where
+    P: Publisher<Payload = ruststream::Take>,
+{
+    for n in 0..10_000 {
+        if timeout(STALLED, publish(publisher, name, n, 64 * 1024))
+            .await
+            .is_err()
+        {
+            println!("{case}: held back after {n}");
+            return;
+        }
+        // The peer and its socket share the runtime.
+        tokio::task::yield_now().await;
+    }
+    panic!("{case}: the peer that does not read never held the publisher back");
+}
+
+/// Publishes until a publish fails, and answers how it failed, after how long from `stopped`, and
+/// whether the message came back whole.
+async fn refused_at_the_stop<P>(
+    publisher: P,
+    name: &str,
+    waiting: mpsc::UnboundedSender<()>,
+) -> (ZmqError, Instant, bool)
+where
+    P: Publisher<Payload = ruststream::Take, Error = ZmqError>,
+{
+    for n in 0..100_000 {
+        let message = OutgoingMessage::produced(name, body(n, 64 * 1024));
+        match publisher.publish(message, None).await {
+            Ok(()) => {
+                let _ = waiting.send(());
+            }
+            Err(failed) => {
+                let at = Instant::now();
+                let error = failed.error().to_string();
+                let whole = failed.into_message().is_some_and(|message| {
+                    message.name() == name && message.payload()[..] == body(n, 64 * 1024)[..]
+                });
+                let error = if error == ZmqError::NotConnected.to_string() {
+                    ZmqError::NotConnected
+                } else {
+                    ZmqError::Receive(error)
+                };
+                return (error, at, whole);
+            }
+        }
+    }
+    panic!("the peer that does not read never held the publisher back");
+}
+
+async fn assert_refused_at_once<B, P>(connected: B, publisher: P, name: &'static str, case: &str)
+where
+    B: ConnectedBroker<Error = ZmqError>,
+    P: Publisher<Payload = ruststream::Take, Error = ZmqError> + Send + Sync + 'static,
+{
+    let (seen, mut progress) = mpsc::unbounded_channel();
+    let publishing = tokio::spawn(refused_at_the_stop(publisher, name, seen));
+    while timeout(STALLED, progress.recv())
+        .await
+        .is_ok_and(|p| p.is_some())
+    {}
+    assert!(!publishing.is_finished(), "{case}: no publish was waiting");
+    let stopped = Instant::now();
+    let publishing = async {
+        timeout(HUNG, publishing)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the waiting publish never ended"))
+            .expect("the publishing task")
+    };
+    let (stopping, (error, at, whole)) =
+        tokio::join!(timeout(HUNG, connected.shutdown()), publishing);
+    stopping
+        .expect("the stop ends")
+        .map_err(|_| ())
+        .expect("the stop succeeds");
+    assert!(
+        matches!(error, ZmqError::NotConnected),
+        "{case}: refused with {error}"
+    );
+    assert!(whole, "{case}: the message did not come back whole");
+    let took = at - stopped;
+    assert!(took < AT_ONCE, "{case}: refused after {took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publish_waiting_for_room_at_a_stop_gets_its_message_back() {
+    for service_binds in [true, false] {
+        let case = format!("service binds: {service_binds}");
+        let at = address();
+        let peer = unread(SocketType::Pull, service_binds, &at).await;
+        if service_binds {
+            let connected = ZmqQueue::new(ZmqEndpoint::bind(at.clone()))
+                .connect()
+                .await
+                .expect("connects");
+            let publisher = connected.publisher();
+            assert_refused_at_once(connected, publisher, "jobs", &format!("queue, {case}")).await;
+        } else {
+            let connected = ZmqQueue::new(ZmqEndpoint::connect(at.clone()))
+                .connect()
+                .await
+                .expect("connects");
+            let publisher = connected.publisher();
+            assert_refused_at_once(connected, publisher, "jobs", &format!("queue, {case}")).await;
+        }
+        drop(peer);
+        let at = address();
+        let peer = unread(SocketType::Sub, service_binds, &at).await;
+        if service_binds {
+            let connected = ZmqFanout::new(ZmqEndpoint::bind(at.clone()))
+                .connect()
+                .await
+                .expect("connects");
+            let publisher = connected.publisher();
+            assert_refused_at_once(connected, publisher, "events", &format!("fan-out, {case}"))
+                .await;
+        } else {
+            let connected = ZmqFanout::new(ZmqEndpoint::connect(at.clone()))
+                .connect()
+                .await
+                .expect("connects");
+            let publisher = connected.publisher();
+            assert_refused_at_once(connected, publisher, "events", &format!("fan-out, {case}"))
+                .await;
+        }
+        drop(peer);
+    }
+}
+
+/// How long the stop of `connected` takes.
+async fn stop_time<B>(connected: B) -> Duration
+where
+    B: ConnectedBroker,
+{
+    let started = Instant::now();
+    timeout(HUNG, connected.shutdown())
+        .await
+        .expect("the stop ends")
+        .map_err(|_| ())
+        .expect("the stop succeeds");
+    started.elapsed()
+}
+
+#[test]
+fn a_stop_with_nothing_queued_does_not_wait() {
+    for service_binds in [true, false] {
+        let at = address();
+        let runtime = service_runtime();
+        let (reader, took) = if service_binds {
+            let reader = Reader::start(ZmqQueue::new(ZmqEndpoint::connect(at.clone())), "jobs");
+            let took = runtime.block_on(async {
+                let connected = ZmqQueue::new(ZmqEndpoint::bind(at.clone()))
+                    .connect()
+                    .await
+                    .expect("connects");
+                let publisher = connected.publisher();
+                warm_up(&publisher, "jobs", &reader).await;
+                sleep(Duration::from_millis(200)).await;
+                stop_time(connected).await
+            });
+            (reader, took)
+        } else {
+            let reader = Reader::start(ZmqQueue::new(ZmqEndpoint::bind(at.clone())), "jobs");
+            let took = runtime.block_on(async {
+                let connected = ZmqQueue::new(ZmqEndpoint::connect(at.clone()))
+                    .connect()
+                    .await
+                    .expect("connects");
+                let publisher = connected.publisher();
+                warm_up(&publisher, "jobs", &reader).await;
+                sleep(Duration::from_millis(200)).await;
+                stop_time(connected).await
+            });
+            (reader, took)
+        };
+        assert!(
+            took < AT_ONCE,
+            "with a reader, binds {service_binds}: {took:?}"
+        );
+        drop(reader);
+    }
+    // Nobody at all: a bound PUB drops what it is given.
+    let took = service_runtime().block_on(async {
+        let connected = ZmqFanout::new(ZmqEndpoint::bind("tcp://127.0.0.1:0"))
+            .connect()
+            .await
+            .expect("connects");
+        let publisher = connected.publisher();
+        publish(&publisher, "events", 0, 100).await;
+        stop_time(connected).await
+    });
+    assert!(took < AT_ONCE, "with nobody: {took:?}");
+}
+
+/// The stop of a publisher whose peer never reads ends at its limit and says what that cost, once
+/// for each socket, and the limit is one for all of them. The runtime has one thread, so that the
+/// warnings are captured on it.
+#[test]
+fn a_peer_that_never_reads_holds_a_stop_for_one_limit_and_is_reported() {
+    let (log, _capture) = Warnings::capture();
+    let runtime = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let at = address();
+    let fan_at = address();
+    let (queue_took, fan_took) = runtime.block_on(async {
+        let peer = unread(SocketType::Pull, false, &at).await;
+        let connected = ZmqQueue::new(ZmqEndpoint::connect(at.clone()))
+            .connect()
+            .await
+            .expect("connects");
+        let (one, other) = (connected.publisher(), connected.publisher());
+        fill(&one, "jobs", "one").await;
+        fill(&other, "jobs", "other").await;
+        let queue_took = stop_time(connected).await;
+        drop(peer);
+
+        let peer = unread(SocketType::Sub, false, &fan_at).await;
+        let connected = ZmqFanout::new(ZmqEndpoint::connect(fan_at.clone()))
+            .connect()
+            .await
+            .expect("connects");
+        let publisher = connected.publisher();
+        // The first publish attaches; the peer's filter arrives a moment later.
+        publish(&publisher, "events", 0, 16).await;
+        sleep(Duration::from_millis(300)).await;
+        fill(&publisher, "events", "fan").await;
+        let fan_took = stop_time(connected).await;
+        drop(peer);
+        (queue_took, fan_took)
+    });
+    for took in <[Duration; 2]>::from((queue_took, fan_took)) {
+        assert!(
+            took > Duration::from_millis(4500) && took < Duration::from_millis(7500),
+            "the stop took {took:?}"
+        );
+    }
+    let lost: Vec<_> = log
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("is lost"))
+        .collect();
+    assert_eq!(lost.len(), 3, "{lost:#?}");
+}
+
+/// A publisher that dials a subscription of its own service: nobody reads what it sent once the
+/// service stops, so the stop does not wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_does_not_wait_for_a_publisher_to_its_own_subscription() {
+    let connected = ZmqQueue::new(ZmqEndpoint::bind("tcp://127.0.0.1:0"))
+        .read_ahead(nonzero!(8_usize))
+        .connect()
+        .await
+        .expect("connects");
+    let unread = connected.subscribe("jobs").await.expect("subscribes");
+    let publisher = connected.publisher();
+    fill(&publisher, "jobs", "own").await;
+    let took = stop_time(connected).await;
+    assert!(took < AT_ONCE, "the stop took {took:?}");
+    drop(unread);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clone_after_a_stop_gets_its_message_back() {
+    let at = address();
+    let connected = ZmqQueue::new(ZmqEndpoint::connect(at))
+        .connect()
+        .await
+        .expect("connects");
+    let publisher = connected.publisher();
+    publish(&publisher, "jobs", 0, 16).await;
+    let clone = publisher.clone();
+    stop_time(connected).await;
+    for publisher in [publisher, clone] {
+        let failed = publisher
+            .publish(OutgoingMessage::produced("jobs", body(7, 16)), None)
+            .await
+            .expect_err("refused");
+        assert!(matches!(failed.error(), ZmqError::NotConnected));
+        let returned = failed.into_message().expect("the message comes back");
+        assert_eq!(number(returned.payload()), 7);
+    }
+}
+
+/// The limit is one of a stop: a publisher dropped in a running service delivers for as long as
+/// it takes.
+#[test]
+fn a_publisher_dropped_in_a_running_service_delivers_to_a_peer_that_comes_late() {
+    let at = address();
+    let runtime = service_runtime();
+    let connected = runtime.block_on(async {
+        let connected = ZmqQueue::new(ZmqEndpoint::connect(at.clone()))
+            .connect()
+            .await
+            .expect("connects");
+        let publisher = connected.publisher();
+        for n in 0..SMALL {
+            publish(&publisher, "jobs", n, 100).await;
+        }
+        publish(&publisher, "jobs", SMALL, LARGE).await;
+        connected
+    });
+    pause(Duration::from_millis(6500));
+    let reader = Reader::start(ZmqQueue::new(ZmqEndpoint::bind(at)), "jobs");
+    assert_eq!(reader.arrived(SMALL + 1).len() as u64, SMALL + 1);
+    runtime.block_on(async { connected.shutdown().await.expect("shuts down") });
+}

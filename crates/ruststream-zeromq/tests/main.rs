@@ -25,6 +25,7 @@ mod peer_not_ready;
 mod peer_restart;
 mod publish_handover;
 mod publisher_before_subscription;
+mod publishers_at_stop;
 mod redelivery;
 mod reopen;
 mod reply_address;
