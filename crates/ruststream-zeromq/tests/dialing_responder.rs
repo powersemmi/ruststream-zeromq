@@ -451,3 +451,31 @@ async fn the_next_requester_is_served_while_the_requests_of_the_last_are_read() 
 async fn a_requester_that_comes_back_under_its_name_is_answered() {
     served_while_the_last_ones_requests_are_read(Some("desk")).await;
 }
+
+/// A handler still runs when its subscription closes, and the requester it answers reconnects
+/// meanwhile: under its name it is dialed again and gets the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_answer_reaches_a_requester_that_comes_back_under_its_name() {
+    let address = address();
+    let first = requester_named(&address, Some("desk")).await;
+    let (connected, mut requests) = responder(&address).await;
+    let to = asked(&first, &mut requests).await;
+    drop(requests);
+    release(first).await;
+
+    let second = requester_named(&address, Some("desk")).await;
+    timeout(HUNG, second.wait_connected(1, HUNG))
+        .await
+        .expect("ends")
+        .expect("the responder dials again");
+    // The requester may hold the connection a moment before the responder lists it.
+    timeout(HUNG, async {
+        while answered(&connected, &to, b"late").await.is_some() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the answer is accepted");
+    assert_eq!(got(&second).await, b"late");
+    connected.shutdown().await.expect("stops");
+}

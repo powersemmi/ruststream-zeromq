@@ -126,7 +126,7 @@ use crate::common::{
     Closer, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, NO_RESPONDER, OTHER_SOCKET, Read,
     Receiving, SharedLifecycle, WireSubscriber,
 };
-use crate::dial::Departed;
+use crate::dial::{Departed, Dialing};
 use crate::endpoint::{Endpoint, EndpointRole, Side, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frame, Frames, Pattern};
 use crate::error::ZmqError;
@@ -345,6 +345,8 @@ pub(crate) struct Router {
     pub(crate) closed: Arc<AtomicU64>,
     /// On an endpoint this broker dials, whether an ended connection is still listed.
     pub(crate) departed: Option<Departed>,
+    /// On an endpoint this broker dials, what dials it again once the requester has gone.
+    pub(crate) _redialing: Option<Dialing>,
 }
 
 /// Closes the ROUTERs no answer may take any more: every closed one while a responder is open,
@@ -823,7 +825,7 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
                 // endpoint leaves no open one.
                 let closer = lifecycle.closer();
                 let release = async || close_closed(&mut *routers.lock().await, &closer);
-                let held = lifecycle
+                let mut held = lifecycle
                     .attach_receiver(&socket, &subscription, release)
                     .await?;
                 // Under the lock a shutdown empties the list with, after it has marked the broker
@@ -849,6 +851,7 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
                     closed: Arc::clone(&open.closed),
                     departed: (lifecycle.endpoint.side() == Side::Connect)
                         .then(|| Departed::watch(Socket::clone(&socket))),
+                    _redialing: held.take_redialing(),
                 });
                 // On a dialed endpoint the closed ROUTER is still here. No address waits for its
                 // close, so neither does this call.
