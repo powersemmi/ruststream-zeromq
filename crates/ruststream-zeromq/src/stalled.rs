@@ -249,6 +249,7 @@ mod tests {
                     stalled: Arc::clone(&stalled),
                     closed: Arc::default(),
                     departed: None,
+                    _redialing: None,
                 }]),
                 stalled,
                 address,
