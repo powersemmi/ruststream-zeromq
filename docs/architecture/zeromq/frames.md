@@ -75,8 +75,9 @@ buffer.
 The responder's ROUTER reads a request with the requester's identity in front of the three
 frames. The crate turns that identity into the `reply-to` header, and the handler's reply is
 addressed there. A requester that named its connection is `zmq-reply:<identity>`. One that named
-none is numbered by the ROUTER from zero, so its address is `zmq-reply:<number>.<identity>`, with
-a random number of that ROUTER; an answer through any other ROUTER is an error. A
+none is numbered by the ROUTER, and two ROUTERs may give out the same number, so its address is
+`zmq-reply:<number>.<identity>`, with a random number of that ROUTER; an answer through any other
+ROUTER is an error. A
 [responder](../../components/request-reply/responders.md) mounts `ToRequester`, which names
 that destination per delivery.
 
