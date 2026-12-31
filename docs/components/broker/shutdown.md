@@ -22,8 +22,9 @@ The shutdown waits only while something is queued: for a peer that does not read
 A publisher that reaches a subscription of the same service is not waited for: nobody reads that subscription once the service stops.
 A publisher that listened on the endpoint before the subscription opened still delivers to the peers that dialed it.
 One still held at the shutdown drops what it had queued for the subscription once that has closed.
-One already dropped keeps it, so when peers that dialed it are connected and only the closed subscription has something queued, the shutdown may wait its five seconds for nothing.
+One already dropped keeps it while peers that dialed it are connected, so when only the closed subscription has something queued, the shutdown may wait its five seconds for nothing.
 The same holds for either when the code that calls `shutdown` still has the subscription open and does not read it.
+With no such peer, what is queued for a closed subscription is dropped by the shutdown, so the next broker on the address gets none of it.
 
 The shutdown returns once the sockets of its dropped subscriptions and publishers have let their addresses go, so the next broker binds them at once.
 It waits a second at most for an address that its closed socket has not let go.

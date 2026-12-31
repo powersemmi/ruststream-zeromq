@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use omq_tokio::{Context as Zmq, Options, Socket, SocketType};
+use ruststream::nonzero;
 use ruststream::prelude::*;
 use ruststream::{
     Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, PublishPolicy, Subscribe, Subscriber,
@@ -958,8 +959,6 @@ async fn a_stopped_broker_sends_nothing_to_the_next_one_on_its_address() {
         sleep(Duration::from_millis(100)).await;
         let took = stop_time(connected).await;
         assert!(took < AT_ONCE, "publisher held: {keep}: {took:?}");
-        // The time a stop gives a delivery has passed.
-        sleep(Duration::from_secs(6)).await;
 
         let next = ZmqQueue::new(ZmqEndpoint::bind(at))
             .connect()
@@ -1013,6 +1012,38 @@ async fn a_stop_takes_nothing_queued_for_an_own_subscription_that_reopened() {
     const QUEUED: u64 = 40;
     let at = address();
     let connected = ZmqQueue::new(ZmqEndpoint::bind(at.clone()))
+        .connect()
+        .await
+        .expect("connects");
+    let publisher = ZmqQueuePublish.pair(&connected).await.expect("pairs");
+    let reader = Reader::start(ZmqQueue::new(ZmqEndpoint::connect(at)), "jobs");
+    warm_up(&publisher, "jobs", &reader).await;
+    drop(connected.subscribe("jobs").await.expect("subscribes"));
+    drop(reader);
+    // The socket notices that both connections have gone.
+    sleep(Duration::from_millis(300)).await;
+    let mut own = connected.subscribe("jobs").await.expect("subscribes");
+    {
+        let mut stream = std::pin::pin!(own.stream());
+        publish(&publisher, "jobs", WARM, 16).await;
+        let first = timeout(HUNG, stream.next()).await.expect("dials again");
+        first.expect("open").expect("a delivery");
+    }
+    for n in 0..QUEUED {
+        publish(&publisher, "jobs", n, 1024 * 1024).await;
+    }
+    stop_time(connected).await;
+    assert_eq!(yielded(own).await.len() as u64, QUEUED);
+}
+
+/// The same with the messages still in the publisher's own queue at the stop: the subscription
+/// takes one ahead, and no peer the publisher accepted is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_keeps_what_is_still_queued_for_an_own_subscription_that_reopened() {
+    const QUEUED: u64 = 40;
+    let at = address();
+    let connected = ZmqQueue::new(ZmqEndpoint::bind(at.clone()))
+        .read_ahead(nonzero!(1))
         .connect()
         .await
         .expect("connects");
