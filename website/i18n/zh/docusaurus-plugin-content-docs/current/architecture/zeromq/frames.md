@@ -59,7 +59,7 @@ ZMTP 是每个 ZeroMQ 套接字底下的协议。双方对端各自发送问候�
 
 <Diagram name="envelope" words={envelope} />
 
-应答方的 ROUTER 读到的请求，在三帧前面带着请求方的身份。本 crate 把这个身份变成 `reply-to` 消息头，处理器的回复就发往那里。自行命名连接的请求方，地址是 `zmq-reply:<身份>`。未命名的请求方由 ROUTER 从零开始编号，因此地址中还带有该 ROUTER 的一个随机数：`zmq-reply:<编号>.<身份>`；经由任何其他 ROUTER 发送回复都会返回错误。[应答方](../../components/request-reply/responders.md)挂载 `ToRequester`，为每次投递指定这个目的地。
+应答方的 ROUTER 读到的请求，在三帧前面带着请求方的身份。本 crate 把这个身份变成 `reply-to` 消息头，处理器的回复就发往那里。自行命名连接的请求方，地址是 `zmq-reply:<身份>`。未命名的请求方由 ROUTER 编号，两个 ROUTER 可能给出相同的编号，因此地址中还带有该 ROUTER 的一个随机数：`zmq-reply:<编号>.<身份>`；经由任何其他 ROUTER 发送回复都会返回错误。[应答方](../../components/request-reply/responders.md)挂载 `ToRequester`，为每次投递指定这个目的地。
 
 回程的帧依次是身份、字面名称 `reply`、消息头和载荷。ROUTER 把它们发给身份所指的连接，并去掉身份。
 
