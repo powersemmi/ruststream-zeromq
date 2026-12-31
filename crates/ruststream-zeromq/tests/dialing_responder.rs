@@ -5,7 +5,7 @@ use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use omq_tokio::{Context as Zmq, Message, Options, Socket, SocketType};
+use omq_tokio::{ConnectionStatus, Context as Zmq, Message, Options, Socket, SocketType};
 use ruststream::{
     Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Subscribe, Subscriber,
 };
@@ -339,4 +339,87 @@ async fn a_redial_keeps_the_requests_of_a_requester_that_has_gone() {
     let to = asked(&second, &mut requests).await;
     assert_eq!(answered(&connected, &to, b"served").await, None);
     assert_eq!(got(&second).await, b"served");
+}
+
+/// While the requests of a requester that has gone are still being read, the next one at its
+/// address is already served, on a connection that outlives the end of the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_requester_is_served_while_the_requests_of_the_last_are_read() {
+    const REQUESTS: usize = 500;
+    let address = address();
+    let first = requester(&address).await;
+    let connected = ZmqRpc::new(ZmqEndpoint::connect(address.as_str()))
+        .read_ahead(NonZeroUsize::new(8).expect("not zero"))
+        .connect()
+        .await
+        .expect("connects");
+    let mut requests = connected.subscribe("greeter").await.expect("subscribes");
+    for _ in 0..REQUESTS {
+        let request = Message::multipart(["greeter", "correlation-id: ask-1", "{}"]);
+        timeout(HUNG, first.send(request))
+            .await
+            .expect("the responder dials")
+            .expect("sends");
+    }
+    // It leaves as the requests are read: its close is done once they are on their way.
+    let leaving = tokio::spawn(release(first));
+
+    let mut second = None;
+    let mut handled = 0;
+    let mut to_first = None;
+    let mut served_after = None;
+    let mut stream = Box::pin(requests.stream());
+    while handled < REQUESTS || served_after.is_none() {
+        let request = timeout(HUNG, stream.next())
+            .await
+            .expect("a request arrives")
+            .expect("the stream is open")
+            .expect("a request");
+        if request.payload() == b"second" {
+            let to = request.headers().reply_to().expect("an address").to_owned();
+            // The one that left still has requests here, and an answer to it is accepted: it
+            // reaches nobody, the next one included.
+            let to_first = to_first.as_deref().expect("read before");
+            assert_eq!(answered(&connected, to_first, b"for nobody").await, None);
+            assert_eq!(answered(&connected, &to, b"served").await, None);
+            let socket: &Socket = second.as_ref().expect("bound");
+            assert_eq!(got(socket).await, b"served");
+            served_after = Some(handled);
+            continue;
+        }
+        handled += 1;
+        to_first = Some(request.headers().reply_to().expect("an address").to_owned());
+        if second.is_none() && leaving.is_finished() {
+            let socket = requester(&address).await;
+            let asking = socket.clone();
+            tokio::spawn(async move {
+                let request = Message::multipart(["greeter", "correlation-id: ask-2", "second"]);
+                asking.send(request).await
+            });
+            second = Some(socket);
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(handled, REQUESTS, "requests were lost");
+    let served_after = served_after.expect("served");
+    assert!(
+        served_after < REQUESTS,
+        "served only after all {served_after} requests of the last one"
+    );
+
+    drop(stream);
+    // The old connection is gone now. The new one is the same, and alone.
+    let second = second.expect("bound");
+    let connection = |peers: Vec<ConnectionStatus>| -> Vec<u64> {
+        peers.iter().map(|peer| peer.connection_id).collect()
+    };
+    let before = connection(second.connections().await.expect("lists"));
+    // Longer than the pause and the handshake of a dial that would follow a wrong "lost".
+    sleep(Duration::from_secs(2)).await;
+    let after = connection(second.connections().await.expect("lists"));
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(after, before, "the new connection was dialed again");
+    let to = asked(&second, &mut requests).await;
+    assert_eq!(answered(&connected, &to, b"still").await, None);
+    assert_eq!(got(&second).await, b"still");
 }
