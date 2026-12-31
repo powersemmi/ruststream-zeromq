@@ -711,7 +711,7 @@ async fn install(
     let listens = lifecycle.listens_here(attached.local.get().is_some());
     let _ = slot.set(attached);
     if listens {
-        lifecycle.listens_alongside(OwnListener(Arc::downgrade(&slot)));
+        lifecycle.listens_alongside(OwnListener::new(&slot));
     }
     Ok(())
 }

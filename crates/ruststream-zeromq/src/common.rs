@@ -2,7 +2,6 @@
 
 use std::fmt;
 use std::future::Future;
-use std::mem;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::panic;
@@ -18,6 +17,7 @@ use ruststream::{Settle, Subscriber, nonzero};
 use tokio::runtime::Handle;
 use tokio::sync::{OnceCell, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::dial::{self, Dialing};
@@ -413,10 +413,28 @@ impl Lifecycle {
     }
 
     /// Waits for the sockets being closed, before a socket of this broker listens on the endpoint.
-    /// Refuses a broker that has shut down in the meantime: the stop waits for the same sockets, and
-    /// a caller that gave up would otherwise take the address it has just left free.
+    /// Refuses a broker that shuts down in the meantime, and ends with it: the stop waits for the
+    /// same sockets, and would otherwise wait for this call first and then for them once more.
+    ///
+    /// Called under [`attaching`](Self::attaching).
     async fn endpoint_free(&self) -> Result<(), ZmqError> {
-        self.sockets_closed().await;
+        // A publisher no longer there to be asked may still be on its way out on another thread:
+        // its socket is with the closer once it is gone.
+        let leaving: Vec<_> = self
+            .listening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|publisher| publisher.slot.strong_count() == 0)
+            .filter_map(|publisher| publisher.gone.clone())
+            .collect();
+        for gone in leaving {
+            gone.cancelled().await;
+        }
+        tokio::select! {
+            () = self.sockets_closed() => {}
+            () = dial::shutdown(self.closing()) => {}
+        }
         self.ensure_open().map(drop)
     }
 
@@ -518,21 +536,25 @@ impl Lifecycle {
             return Err(endpoint_taken(subscription, &held.subscription));
         }
         release().await;
-        self.endpoint_free().await?;
         // A publisher that attached while the endpoint was free listens on it itself: on a fixed
         // port the bind below would find the address taken, and on port zero the publisher would
         // keep sending to its own listener, which nothing reads.
         // Such a publisher gives up its listener and dials the subscription once it has bound;
         // its socket stays the one it publishes through, so a publish never waits for this.
-        let listening: Vec<_> = mem::take(
-            &mut *self
-                .listening
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
-        .into_iter()
-        .filter_map(|publisher| publisher.0.upgrade())
-        .collect();
+        // Held from before the wait for the closing sockets: one dropped after that wait would
+        // still listen when the subscription binds.
+        let listening: Vec<_> = self
+            .listening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(|publisher| publisher.slot.upgrade())
+            .collect();
+        self.endpoint_free().await?;
+        self.listening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         // Publishers that paired while the endpoint was free share the one socket that listens
         // there, so the first of them to give it up is the one whose socket dials the subscription.
         let mut dials = Vec::with_capacity(listening.len());
@@ -617,7 +639,7 @@ impl Lifecycle {
             .listening
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        listening.retain(OwnListener::is_alive);
+        listening.retain(OwnListener::is_here);
         listening.push(publisher);
     }
 
@@ -635,9 +657,9 @@ impl Lifecycle {
             .listening
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        listening.retain(OwnListener::is_alive);
+        listening.retain(OwnListener::is_here);
         listening.iter().find_map(|publisher| {
-            let slot = publisher.0.upgrade()?;
+            let slot = publisher.slot.upgrade()?;
             slot.get()
                 .and_then(|attached| attached.socket.socket())
                 .map(Outlet::share)
@@ -715,6 +737,9 @@ pub(crate) struct Outlet {
     /// the publisher goes. Shared by every publisher that sends through the same listening socket,
     /// so the listener is given up once.
     listening: Option<Arc<OwnAddress>>,
+    /// Cancelled once this publisher has gone and its socket, if it was the last to send through a
+    /// listening one, is with the closer.
+    gone: CancellationToken,
 }
 
 /// The address a publisher's socket listens on, until a subscription takes it over.
@@ -728,17 +753,17 @@ struct OwnAddress {
 /// listens next waits for the address.
 impl Drop for Outlet {
     fn drop(&mut self) {
-        let Some(own) = self.listening.take().and_then(Arc::into_inner) else {
-            return;
-        };
-        let listens = own
-            .address
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some();
-        if listens {
-            own.closer.close_listening(self.socket.clone());
+        if let Some(own) = self.listening.take().and_then(Arc::into_inner) {
+            let listens = own
+                .address
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some();
+            if listens {
+                own.closer.close_listening(self.socket.clone());
+            }
         }
+        self.gone.cancel();
     }
 }
 
@@ -752,6 +777,7 @@ impl Outlet {
                     closer,
                 })
             }),
+            gone: CancellationToken::new(),
         }
     }
 
@@ -760,6 +786,7 @@ impl Outlet {
         Self {
             socket: self.socket.clone(),
             listening: self.listening.clone(),
+            gone: CancellationToken::new(),
         }
     }
 
@@ -905,7 +932,11 @@ impl Attached {
 pub(crate) type PublisherSlot = Arc<OnceCell<Attached>>;
 
 /// A publisher of this service whose socket listens on the endpoint itself.
-pub(crate) struct OwnListener(pub(crate) Weak<OnceCell<Attached>>);
+pub(crate) struct OwnListener {
+    slot: Weak<OnceCell<Attached>>,
+    /// [`Outlet::gone`] of its socket; `None` in process, where there is none.
+    gone: Option<CancellationToken>,
+}
 
 impl fmt::Debug for OwnListener {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -914,8 +945,18 @@ impl fmt::Debug for OwnListener {
 }
 
 impl OwnListener {
-    fn is_alive(&self) -> bool {
-        self.0.strong_count() > 0
+    /// The publisher whose socket is installed in `slot`.
+    pub(crate) fn new(slot: &PublisherSlot) -> Self {
+        let outlet = slot.get().and_then(|attached| attached.socket.socket());
+        Self {
+            slot: Arc::downgrade(slot),
+            gone: outlet.map(|outlet| outlet.gone.clone()),
+        }
+    }
+
+    /// Whether the publisher is there, or still on its way out.
+    fn is_here(&self) -> bool {
+        self.slot.strong_count() > 0 || self.gone.as_ref().is_some_and(|gone| !gone.is_cancelled())
     }
 }
 
