@@ -8,6 +8,8 @@
 //! the address next, so it does not reconnect, and every connection after the first is dialed here.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use omq_tokio::{Error, MonitorEvent, MonitorRecvError, MonitorStream, Options, Socket};
@@ -148,6 +150,54 @@ impl Kept {
                 ),
             }
         }
+    }
+}
+
+/// Whether the requester a responder's ROUTER dialed has gone.
+///
+/// A connection that has ended stays listed while requests it brought wait for room in the receive
+/// queue, and for that long the client takes answers for it, which it then drops. The ROUTER has no
+/// other connection, so one flag speaks for all its requesters. It is kept for as long as the
+/// ROUTER, which answers after its subscription has closed too.
+#[derive(Debug)]
+pub(crate) struct Departed {
+    ended: Arc<AtomicBool>,
+    watch: AbortHandle,
+}
+
+impl Departed {
+    /// Watches `socket` on the current runtime, until it closes or the watch is dropped.
+    pub(crate) fn watch(socket: Socket) -> Self {
+        let ended = Arc::new(AtomicBool::new(false));
+        let told = Arc::clone(&ended);
+        let watch = tokio::spawn(async move {
+            loop {
+                // Read before the list, so that no change between the two is missed.
+                let seen = socket.connections_generation();
+                let Ok(peers) = socket.connections().await else {
+                    return;
+                };
+                let gone = !peers.is_empty() && peers.iter().all(|peer| peer.ended);
+                told.store(gone, Ordering::Relaxed);
+                if socket.connections_changed(seen).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            ended,
+            watch: watch.abort_handle(),
+        }
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Departed {
+    fn drop(&mut self) {
+        self.watch.abort();
     }
 }
 
@@ -327,8 +377,7 @@ pub(crate) async fn caller(
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use omq_tokio::{Context, Message, SocketType};
     use tokio::sync::mpsc;

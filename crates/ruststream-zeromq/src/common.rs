@@ -1530,6 +1530,8 @@ pub(crate) enum SendFailure {
     /// The request an answer is for came through another responder socket. The frames were not
     /// sent.
     OtherSocket(Message),
+    /// The requester an answer goes to has gone. The frames were not sent.
+    Gone(Message),
     /// No responder socket takes answers now. The frames were not sent.
     NoResponder(Message),
     /// The socket is closed.
@@ -1555,6 +1557,8 @@ impl SendFailure {
                 Some(frames),
             ),
             Self::OtherSocket(frames) => (OTHER_SOCKET.to_owned(), Some(frames)),
+            // In the client's own words for an answer it has no connection for.
+            Self::Gone(frames) => ("no route to peer".to_owned(), Some(frames)),
             Self::NoResponder(frames) => (NO_RESPONDER.to_owned(), Some(frames)),
             Self::Closed => ("the socket is closed".to_owned(), None),
             Self::Wire(reason) => (reason, None),

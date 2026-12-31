@@ -126,7 +126,8 @@ use crate::common::{
     Closer, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, NO_RESPONDER, OTHER_SOCKET, Read,
     Receiving, SharedLifecycle, WireSubscriber,
 };
-use crate::endpoint::{Endpoint, EndpointRole, ZmqEndpoint};
+use crate::dial::Departed;
+use crate::endpoint::{Endpoint, EndpointRole, Side, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frame, Frames, Pattern};
 use crate::error::ZmqError;
 #[cfg(feature = "testing")]
@@ -342,6 +343,8 @@ pub(crate) struct Router {
     /// Zero while the subscription that reads the ROUTER is open, then its place in the order in
     /// which the subscriptions closed.
     pub(crate) closed: Arc<AtomicU64>,
+    /// On an endpoint this broker dials, whether the requester there has gone.
+    pub(crate) departed: Option<Departed>,
 }
 
 /// Closes the ROUTERs no answer may take any more: every closed one while a responder is open,
@@ -844,6 +847,8 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
                     number,
                     stalled: Arc::default(),
                     closed: Arc::clone(&open.closed),
+                    departed: (lifecycle.endpoint.side() == Side::Connect)
+                        .then(|| Departed::watch(Socket::clone(&socket))),
                 });
                 // On a dialed endpoint the closed ROUTER is still here. No address waits for its
                 // close, so neither does this call.
