@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::lock::MutexGuard as SocketGuard;
-use omq_tokio::{Error, Message, Socket, TrySendError};
+use omq_tokio::{ConnectionStatus, Error, Message, Socket, TrySendError};
 use tokio::time::timeout;
 
 use crate::common::{PEER_WINDOW, SendFailure, Unsent};
@@ -100,7 +100,8 @@ impl Stalled {
 /// ROUTER in `guard` is refused, and so is one whose requester has gone.
 ///
 /// A queue with room takes it at once. A full one is waited on for the limit, outside the lock,
-/// unless its requester is marked already.
+/// unless its requester is marked already. While an ended connection is still listed, the client
+/// is asked about the requester first, outside the lock too.
 ///
 /// # Cancel safety
 ///
@@ -127,28 +128,78 @@ pub(crate) async fn answer(
     else {
         return Err(SendFailure::OtherSocket(message).into_unsent(name));
     };
-    if departed.as_ref().is_some_and(Departed::is_gone) {
-        return Err(SendFailure::Gone(message).into_unsent(name));
+    if departed.as_ref().is_some_and(Departed::has_ended) {
+        let (socket, stalled) = (socket.clone(), Arc::clone(stalled));
+        drop(guard);
+        // Boxed, as the wait for room is: paid only while an ended connection is listed.
+        return Box::pin(look_then_offer(&socket, &stalled, name, message)).await;
     }
+    match offer(socket, stalled, name, message)? {
+        None => Ok(()),
+        Some(message) => {
+            let (socket, stalled) = (socket.clone(), Arc::clone(stalled));
+            drop(guard);
+            // Boxed: the client's send future is large, and every publish would carry it.
+            // The allocation is paid only when a queue is full.
+            Box::pin(stalled.wait(&socket, name, message)).await
+        }
+    }
+}
+
+/// Hands `message` to `socket` without waiting. Gives it back where the queue of its requester is
+/// full.
+fn offer(
+    socket: &Socket,
+    stalled: &Stalled,
+    name: &str,
+    message: Message,
+) -> Result<Option<Message>, Unsent> {
     let marked = (stalled.marked.load(Ordering::Relaxed) != 0).then(|| identity(&message));
     let failure = match socket.try_send(message) {
         Ok(()) => {
             if let Some(requester) = marked {
                 stalled.unmark(&requester);
             }
-            return Ok(());
+            return Ok(None);
         }
-        Err(TrySendError::Full(message)) => {
-            let (socket, stalled) = (socket.clone(), Arc::clone(stalled));
-            drop(guard);
-            // Boxed: the client's send future is large, and every publish would carry it.
-            // The allocation is paid only when a queue is full.
-            return Box::pin(stalled.wait(&socket, name, message)).await;
-        }
+        Err(TrySendError::Full(message)) => return Ok(Some(message)),
         Err(TrySendError::Closed) => SendFailure::Closed,
         Err(TrySendError::Error(err)) => SendFailure::Wire(err.to_string()),
     };
     Err(failure.into_unsent(name))
+}
+
+/// [`answer`] while an ended connection is listed: refuses the answer of a requester that only an
+/// ended connection stands for, and sends any other.
+///
+/// A living requester is never refused: the client lists a connection before it lets a request of
+/// it be received, so the list asked for here holds the connection of whoever is answered.
+async fn look_then_offer(
+    socket: &Socket,
+    stalled: &Stalled,
+    name: &str,
+    message: Message,
+) -> Result<(), Unsent> {
+    let Ok(peers) = socket.connections().await else {
+        return Err(Unsent {
+            frames: Some(message),
+            ..SendFailure::Closed.into_unsent(name)
+        });
+    };
+    if gone(&peers, &identity(&message)) {
+        return Err(SendFailure::Gone(message).into_unsent(name));
+    }
+    match offer(socket, stalled, name, message)? {
+        None => Ok(()),
+        Some(message) => stalled.wait(socket, name, message).await,
+    }
+}
+
+/// Whether only an ended connection of `peers` stands for the requester known as `identity`: one
+/// name may stand for an ended connection and the living one that took its place.
+fn gone(peers: &[ConnectionStatus], identity: &Bytes) -> bool {
+    let mut named = peers.iter().filter(|peer| peer.identity == *identity);
+    named.next().is_some_and(|first| first.ended) && named.all(|peer| peer.ended)
 }
 
 /// The identity frame an answer is addressed by.
@@ -271,6 +322,36 @@ mod tests {
         let marks: Vec<_> = stalled.peers().iter().cloned().collect();
         assert_eq!(stalled.marked.load(Ordering::Relaxed), marks.len());
         marks
+    }
+
+    /// Marks the ROUTER as one where some connection has ended, as its watch does.
+    async fn raise(responder: &Responder) {
+        responder.router.lock().await[0].departed = Some(Departed::raised());
+    }
+
+    /// The watch of a ROUTER runs behind what it watches: the flag may still be up when the next
+    /// requester has connected and asked. The list the answer asks for is what decides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_to_a_living_requester_passes_with_the_flag_up() {
+        let responder = Responder::bound(LIMIT).await;
+        let (peer, requester) = responder.requester().await;
+        raise(&responder).await;
+        responder.answer(&requester).await.expect("accepted");
+        timeout(HUNG, peer.recv())
+            .await
+            .expect("arrives")
+            .expect("receives");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_that_cannot_ask_a_closed_router_comes_back() {
+        let responder = Responder::bound(LIMIT).await;
+        let (_peer, requester) = responder.requester().await;
+        raise(&responder).await;
+        responder.router().await.close().await.expect("closes");
+        let refused = responder.answer(&requester).await.expect_err("refused");
+        assert!(refused.error.to_string().contains("closed"));
+        assert!(refused.frames.is_some(), "the answer comes back");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
