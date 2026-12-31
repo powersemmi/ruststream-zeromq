@@ -196,6 +196,9 @@ pub(crate) struct Lifecycle {
     /// The sockets being closed. Closed from the start, so that waiting on it ends once it is
     /// empty.
     closing_sockets: TaskTracker,
+    /// The attaches running, which go on when their caller gives up, so that a shutdown waits for
+    /// one that is binding. Closed from the start, as [`closing_sockets`](Self::closing_sockets).
+    attaches: TaskTracker,
     /// The client's context on the runtime the broker connected on, which every socket of this
     /// broker is made in.
     context: Context,
@@ -241,6 +244,8 @@ impl Lifecycle {
     pub(crate) fn new(endpoint: Endpoint) -> Self {
         let closing_sockets = TaskTracker::new();
         closing_sockets.close();
+        let attaches = TaskTracker::new();
+        attaches.close();
         Self {
             endpoint,
             #[cfg(feature = "testing")]
@@ -252,6 +257,7 @@ impl Lifecycle {
             state: AtomicU8::new(0),
             closing: watch::Sender::new(false),
             closing_sockets,
+            attaches,
             // Built inside `connect`, which the runtime the broker connects on polls.
             context: Context::current(),
             runtime: Handle::current(),
@@ -296,6 +302,8 @@ impl Lifecycle {
 
     /// Runs `attach` on the runtime the broker connected on and returns its outcome: one spawn
     /// per subscription or publisher attach, never per message.
+    ///
+    /// The attach goes on when its caller gives up, and [`stopped`](Self::stopped) waits for it.
     pub(crate) async fn on_runtime<Attach, Output>(
         &self,
         attach: Attach,
@@ -304,8 +312,12 @@ impl Lifecycle {
         Attach: Future<Output = Result<Output, ZmqError>> + Send + 'static,
         Output: Send + 'static,
     {
-        match self.runtime.spawn(attach).await {
-            Ok(outcome) => outcome,
+        let running = self.attaches.token();
+        // The token goes with the outcome and is dropped after it: an outcome nobody takes has
+        // handed its socket to the closer by the time the attach counts as over.
+        let attaching = self.runtime.spawn(async move { (attach.await, running) });
+        match attaching.await {
+            Ok((outcome, _running)) => outcome,
             Err(err) if err.is_panic() => panic::resume_unwind(err.into_panic()),
             // Cancelled only by that runtime shutting down, which takes the broker with it.
             Err(_) => Err(ZmqError::NotConnected),
@@ -364,6 +376,18 @@ impl Lifecycle {
                 "a closing socket has not let its address go in time"
             );
         }
+    }
+
+    /// What a shutdown waits for once it has marked the broker closed: the attaches still running,
+    /// which find it closed or bind and let go again, and then the sockets being closed.
+    pub(crate) async fn stopped(&self) {
+        if !self.attaches.is_empty() && timeout(CLOSE_WAIT, self.attaches.wait()).await.is_err() {
+            tracing::warn!(
+                endpoint = %self.endpoint.address(),
+                "a socket was still attaching when the broker stopped"
+            );
+        }
+        self.sockets_closed().await;
     }
 
     /// Waits for the sockets being closed, before a socket of this broker listens on the endpoint.
@@ -544,8 +568,8 @@ impl Lifecycle {
     /// publisher picks stays the place it attaches to, and a publisher that listens is on
     /// [`listens_alongside`](Self::listens_alongside)'s list before a subscription looks.
     ///
-    /// Taken before the publisher's own slot, as a subscription takes them, and only on the
-    /// attach, never on a send.
+    /// Taken by the task that attaches, so an attach whose caller gave up still holds it, and only
+    /// on the attach, never on a send.
     pub(crate) async fn attaching(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.binding.lock().await
     }

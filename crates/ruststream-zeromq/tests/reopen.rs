@@ -1,6 +1,7 @@
 //! A closed subscription frees its address: the next one opens on it, and a stopped broker leaves
 //! it to whoever binds next.
 
+use std::hint::spin_loop;
 use std::net::TcpListener;
 use std::pin::pin;
 use std::thread;
@@ -670,9 +671,9 @@ async fn a_close_that_delivers_everything_is_not_logged() {
     assert_eq!(lost(&log), Vec::<String>::new());
 }
 
-/// A PUSH in raw ZMTP that has sent one message and then neither reads nor closes, as the socket of
-/// a host that lost its power.
-async fn frozen_push(address: &str) -> TcpStream {
+/// A PUSH or a PUB in raw ZMTP that has sent one message and then neither reads nor closes, as the
+/// socket of a host that lost its power.
+async fn frozen(kind: &str, address: &str) -> TcpStream {
     let port = address.strip_prefix("tcp://").expect("a TCP address");
     let mut push = TcpStream::connect(port).await.expect("dials");
     // The greeting of the NULL mechanism, version 3.0.
@@ -680,9 +681,12 @@ async fn frozen_push(address: &str) -> TcpStream {
     greeting[..11].copy_from_slice(&[0xff, 0, 0, 0, 0, 0, 0, 0, 1, 0x7f, 3]);
     greeting[12..16].copy_from_slice(b"NULL");
     push.write_all(&greeting).await.expect("greets");
-    push.write_all(b"\x04\x1a\x05READY\x0bSocket-Type\x00\x00\x00\x04PUSH")
-        .await
-        .expect("is ready");
+    let length = u8::try_from(kind.len()).expect("a short name");
+    let mut ready = vec![4, 22 + length];
+    ready.extend_from_slice(b"\x05READY\x0bSocket-Type\x00\x00\x00");
+    ready.push(length);
+    ready.extend_from_slice(kind.as_bytes());
+    push.write_all(&ready).await.expect("is ready");
     push.write_all(b"\x01\x04echo\x01\x00\x00\x03job")
         .await
         .expect("sends");
@@ -699,7 +703,7 @@ async fn a_frozen_sender_is_not_logged_as_a_loss() {
         .await
         .expect("connects");
     let mut subscriber = connected.subscribe("echo").await.expect("opens");
-    let push = frozen_push(&address).await;
+    let push = frozen("PUSH", &address).await;
     drop(next(&mut subscriber).await);
     drop(subscriber);
     drop(connected.subscribe("echo").await.expect("opens again"));
@@ -804,6 +808,88 @@ a_publisher_takes_the_address_over!(
     ZmqFanout,
     SocketType::Pub
 );
+
+macro_rules! a_publish_given_up_leaves_the_address {
+    ($name:ident, $broker:ty, $kind:expr) => {
+        /// A publish whose caller gave up while the closed socket still held the address goes on
+        /// attaching, and must not take the address from under the next subscription.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $name() {
+            let address = address();
+            let connected = <$broker>::new(ZmqEndpoint::bind(address.clone()))
+                .connect()
+                .await
+                .expect("connects");
+            let mut subscriber = connected.subscribe("echo").await.expect("binds");
+            let frozen = frozen($kind, &address).await;
+            drop(next(&mut subscriber).await);
+            drop(subscriber);
+            let publisher = connected.publisher();
+            let message = OutgoingMessage::new("echo", b"job").with_headers(HeaderMap::new());
+            timeout(Duration::from_millis(100), publisher.publish(message, None))
+                .await
+                .expect_err("the closed socket still holds the address");
+
+            let again = timeout(GUARD, connected.subscribe("echo"))
+                .await
+                .expect("the reopening is bounded")
+                .expect("takes the address");
+            drop((again, publisher, frozen));
+            connected.shutdown().await.expect("shuts down");
+        }
+    };
+}
+
+a_publish_given_up_leaves_the_address!(
+    a_queue_publish_given_up_leaves_the_address_to_the_next_subscription,
+    ZmqQueue,
+    "PUSH"
+);
+a_publish_given_up_leaves_the_address!(
+    a_fanout_publish_given_up_leaves_the_address_to_the_next_subscription,
+    ZmqFanout,
+    "PUB"
+);
+
+macro_rules! a_stop_waits_for_an_abandoned_opening {
+    ($name:ident, $broker:ty) => {
+        /// A subscribe may be given up at any point of its bind, and the stop waits for it there.
+        /// The bind runs on another thread, so a growing delay makes the stop meet each point.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $name() {
+            let address = address();
+            let port = address.strip_prefix("tcp://").expect("a TCP address");
+            for delay in (0..GIVEN_UP).map(Duration::from_micros) {
+                let connected = <$broker>::new(ZmqEndpoint::bind(address.clone()))
+                    .connect()
+                    .await
+                    .expect("connects");
+                {
+                    let mut opening = pin!(connected.subscribe("echo"));
+                    let _ = poll!(opening.as_mut());
+                    let started = Instant::now();
+                    while started.elapsed() < delay {
+                        spin_loop();
+                    }
+                }
+                connected.shutdown().await.expect("shuts down");
+                let stopped = Instant::now();
+                while stopped.elapsed() < Duration::from_millis(1) {
+                    if let Err(held) = TcpListener::bind(port) {
+                        panic!("given up after {delay:?}, it holds the address: {held}");
+                    }
+                }
+            }
+        }
+    };
+}
+
+/// The longest delay before a subscribe is given up, in microseconds: more than a bind takes.
+const GIVEN_UP: u64 = 400;
+
+a_stop_waits_for_an_abandoned_opening!(a_stop_waits_for_an_abandoned_queue_opening, ZmqQueue);
+a_stop_waits_for_an_abandoned_opening!(a_stop_waits_for_an_abandoned_fanout_opening, ZmqFanout);
+a_stop_waits_for_an_abandoned_opening!(a_stop_waits_for_an_abandoned_responder_opening, ZmqRpc);
 
 /// The body of an answer of the responder that stays open.
 const KEPT: &[u8] = b"kept";

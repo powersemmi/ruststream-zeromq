@@ -696,7 +696,7 @@ impl<Env: Envelope> ConnectedBroker for ConnectedZmqRpc<Env> {
                 lifecycle.close_socket(router.socket);
             }
         }
-        lifecycle.sockets_closed().await;
+        lifecycle.stopped().await;
         Ok(())
     }
 }
