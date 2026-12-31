@@ -11,15 +11,26 @@ import TabItem from '@theme/TabItem';
 
 `shutdown` closes the connected form; a publisher handed out earlier reports [`ZmqError::NotConnected`](./errors.md) and never sends.
 
-The broker's shutdown returns once the sockets of its dropped subscriptions and publishers have let their addresses go, so the next broker binds them at once.
-A queue or a fan-out subscription still open at that moment keeps its address until it is dropped, and so does a publisher that listens on the endpoint itself.
-A dropped publisher that listened there, and whose peer does not read, holds the shutdown for six seconds at most; its socket goes on delivering and keeps the address until it is done.
+The broker's shutdown delivers what its queue or fan-out publishers accepted, whether a publisher is still held or already dropped.
+It has five seconds for that, counted from the call and shared by all the publishers of the broker.
+What a peer has not taken by then is lost, and a warning in the log says so.
+This also holds in a process that lives on after the shutdown.
+In a running service a dropped publisher goes on delivering with no limit: a slow peer, or one that comes up later, still gets everything.
+The brokers of a service stop one after another, each with five seconds of its own, so three brokers whose peers do not take their messages can take fifteen.
+
+The shutdown waits only while something is queued: for a peer that does not read, and, on a queue the service dials, when nobody is at the address.
+A publisher that reaches a subscription of the same service is not waited for: nobody reads that subscription once the service stops.
+A publisher that listened on the endpoint before the subscription opened still delivers to the peers that dialed it.
+One still held at the shutdown drops what it had queued for the subscription once that has closed.
+One already dropped keeps it, so when peers that dialed it are connected and only the closed subscription has something queued, the shutdown may wait its five seconds for nothing.
+
+The shutdown returns once the sockets of its dropped subscriptions and publishers have let their addresses go, so the next broker binds them at once.
+A queue or a fan-out subscription still open at that moment keeps its address until it is dropped.
+A publisher that listened on the endpoint lets the address go with the shutdown.
 Every [responder](../request-reply/responders.md)'s socket is closed by the shutdown itself, which first delivers the answers it took.
 Requesters that do not read them hold the shutdown for five seconds at most in all, and what they have not taken by then is lost.
-A message a publish handed to a socket is the socket's to deliver: a socket that is closed or dropped keeps sending what it accepted to a peer that takes it, for as long as the process runs, as a libzmq socket lingers.
 The DEALER of a [request](../request-reply/index.md) closes with its request, and what is not on the wire yet goes with it.
 The broker's shutdown ends a waiting request at once.
-A message still queued when the process exits is lost.
 The runtime first stops the subscriptions and lets the handlers in flight finish.
 A handler that waits in a publish or for the response to a request is in flight, and the stop waits with it.
 A request holds it until the response comes or its time runs out.
@@ -31,7 +42,9 @@ On a queue or a fan-out the service binds itself, a stop waits for the delay of 
 A service that must keep such a copy uses a broker that stores messages.
 
 A publisher can outlive the broker: one a startup hook kept, one a sibling task took from [`RunningApp::publisher`](api:ruststream::runtime::RunningApp::publisher), or a clone of either.
-After shutdown, a publish through it returns `ZmqError::NotConnected` with the message it did not send.
+After shutdown, a publish through it returns `ZmqError::NotConnected` with the message.
+A publish that is waiting for room when the broker shuts down ends the same way, at once.
+Only a publish that meets the socket already closing returns `ZmqError::NotConnected` without the message; it was not sent.
 An answer and a request after shutdown fail the same way.
 
 [Running in production](../../guides/production.md) covers what a service does at shutdown.
