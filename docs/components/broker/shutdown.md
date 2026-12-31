@@ -11,8 +11,9 @@ import TabItem from '@theme/TabItem';
 
 `shutdown` closes the connected form; a publisher handed out earlier reports [`ZmqError::NotConnected`](./errors.md) and never sends.
 
-The broker's shutdown returns once the sockets of its subscriptions have let their addresses go, so the next broker binds them at once.
-A queue or a fan-out subscription still open at that moment keeps its address until it is dropped.
+The broker's shutdown returns once the sockets of its dropped subscriptions and publishers have let their addresses go, so the next broker binds them at once.
+A queue or a fan-out subscription still open at that moment keeps its address until it is dropped, and so does a publisher that listens on the endpoint itself.
+A dropped publisher that listened there, and whose peer does not read, holds the shutdown for six seconds at most; its socket goes on delivering and keeps the address until it is done.
 Every [responder](../request-reply/responders.md)'s socket is closed by the shutdown itself, which first delivers the answers it took.
 Requesters that do not read them hold the shutdown for five seconds at most in all, and what they have not taken by then is lost.
 A message a publish handed to a socket is the socket's to deliver: a socket that is closed or dropped keeps sending what it accepted to a peer that takes it, for as long as the process runs, as a libzmq socket lingers.

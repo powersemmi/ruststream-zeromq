@@ -12,7 +12,7 @@ use futures::{StreamExt, poll};
 use omq_tokio::{Context as Zmq, Message, Options, Socket, SocketType};
 use ruststream::{
     Broker, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Publisher, Subscribe,
-    Subscriber,
+    Subscriber, Take,
 };
 use ruststream_zeromq::{
     ConnectedZmqRpc, ZmqEndpoint, ZmqFanout, ZmqQueue, ZmqRequest, ZmqRpc, ZmqRpcPublisher,
@@ -1184,4 +1184,140 @@ async fn requesters_that_never_read_hold_a_stop_for_one_bound_not_two() {
     assert!(held >= Duration::from_secs(4), "answers stood: {held:?}");
     assert!(held < BOUND, "one bound for both: {held:?}");
     drop((first, second, dealer));
+}
+
+macro_rules! a_dropped_publisher_frees_the_address {
+    ($next:ident, $stop:ident, $unpolled:ident, $broker:ty, $kind:expr) => {
+        /// A publisher that listens on the endpoint itself frees it once it is dropped: the next
+        /// publisher and the next subscription wait for its socket.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $next() {
+            for _ in 0..ROUNDS {
+                let address = address();
+                let peer = receiving($kind, &address).await;
+                let connected = <$broker>::new(ZmqEndpoint::bind(address))
+                    .connect()
+                    .await
+                    .expect("connects");
+                published(connected.publisher()).await;
+                published(connected.publisher()).await;
+                drop(connected.subscribe("echo").await.expect("binds"));
+                connected.shutdown().await.expect("shuts down");
+                drop(peer);
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $stop() {
+            for _ in 0..ROUNDS {
+                let address = address();
+                let peer = receiving($kind, &address).await;
+                let connected = <$broker>::new(ZmqEndpoint::bind(address.clone()))
+                    .connect()
+                    .await
+                    .expect("connects");
+                published(connected.publisher()).await;
+                connected.shutdown().await.expect("shuts down");
+                let port = address.strip_prefix("tcp://").expect("a TCP address");
+                drop(TcpListener::bind(port).expect("the address is free"));
+                drop(peer);
+            }
+        }
+
+        /// A publish that is still there but no longer polled, as the losing arm of a `select!`,
+        /// has nothing left for a stop to wait for once its socket is attached.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $unpolled() {
+            let address = address();
+            let connected = <$broker>::new(ZmqEndpoint::bind(address.clone()))
+                .connect()
+                .await
+                .expect("connects");
+            let publisher = connected.publisher();
+            let message = OutgoingMessage::new("echo", b"job").with_headers(HeaderMap::new());
+            let mut publish = pin!(publisher.publish(message, None));
+            assert!(
+                poll!(publish.as_mut()).is_pending(),
+                "it attaches on a task"
+            );
+            let started = Instant::now();
+            connected.shutdown().await.expect("shuts down");
+            assert!(started.elapsed() < STANDING, "{:?}", started.elapsed());
+        }
+    };
+}
+
+/// A raw peer that dials `address` and takes every message.
+async fn receiving(kind: SocketType, address: &str) -> Socket {
+    let socket = Zmq::current().socket(kind, Options::default());
+    if kind == SocketType::Sub {
+        socket.subscribe("").await.expect("subscribes");
+    }
+    socket.connect(address).await.expect("dials");
+    socket
+}
+
+/// Publishes once and drops the publisher.
+async fn published(publisher: impl Publisher<Payload = Take, Options = ()>) {
+    let message = OutgoingMessage::new("echo", b"job").with_headers(HeaderMap::new());
+    let sent = timeout(GUARD, publisher.publish(message, None))
+        .await
+        .expect("the publish ends");
+    if let Err(refused) = sent {
+        panic!("the endpoint is free: {}", refused.error());
+    }
+}
+
+a_dropped_publisher_frees_the_address!(
+    a_dropped_queue_publisher_leaves_the_address_to_whoever_listens_next,
+    a_stop_waits_for_a_dropped_queue_publisher,
+    a_queue_publish_nobody_polls_holds_no_stop,
+    ZmqQueue,
+    SocketType::Pull
+);
+a_dropped_publisher_frees_the_address!(
+    a_dropped_fanout_publisher_leaves_the_address_to_whoever_listens_next,
+    a_stop_waits_for_a_dropped_fanout_publisher,
+    a_fanout_publish_nobody_polls_holds_no_stop,
+    ZmqFanout,
+    SocketType::Sub
+);
+
+/// A stop does not wait for ever for a dropped publisher whose peer does not read, and takes
+/// nothing from that peer: what the publisher's socket accepted still arrives after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_publisher_with_a_slow_peer_holds_a_stop_for_a_bound_and_loses_nothing() {
+    let address = address();
+    let peer = Zmq::current().socket(SocketType::Pull, Options::default().recv_hwm(1));
+    peer.connect(address.as_str()).await.expect("dials");
+    let connected = ZmqQueue::new(ZmqEndpoint::bind(address))
+        .connect()
+        .await
+        .expect("connects");
+    let publisher = connected.publisher();
+    let body = vec![1; 64 * 1024];
+    let taken = timeout(GUARD, async {
+        let mut taken = 0;
+        loop {
+            let message = OutgoingMessage::new("echo", &body).with_headers(HeaderMap::new());
+            // A publish given up while it waits for room sends nothing.
+            match timeout(STANDING, publisher.publish(message, None)).await {
+                Ok(sent) => assert!(sent.is_ok(), "there is room"),
+                Err(_full) => break taken,
+            }
+            taken += 1;
+        }
+    })
+    .await
+    .expect("the queue fills");
+    drop(publisher);
+
+    let started = Instant::now();
+    connected.shutdown().await.expect("shuts down");
+    let held = started.elapsed();
+    assert!(held < BOUND, "{held:?}");
+
+    let (mut count, reading) = drain(peer);
+    assert_eq!(arrived(&mut count, taken).await, taken);
+    reading.abort();
 }
