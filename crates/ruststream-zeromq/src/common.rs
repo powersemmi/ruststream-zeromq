@@ -222,6 +222,17 @@ pub(crate) struct Listener {
     pub(crate) address: String,
     /// The subscription that bound it, which is what receives a message sent there.
     pub(crate) subscription: String,
+    /// Set once that subscription has closed.
+    closed: AtomicBool,
+}
+
+/// The subscription of this service a publisher's socket dials.
+#[derive(Debug)]
+struct OwnDial {
+    listener: Arc<Listener>,
+    /// The highest connection id among the peers the socket accepted while it listened on the
+    /// endpoint itself. `None` when it dialed from the start, or nobody had connected.
+    accepted_up_to: Option<u64>,
 }
 
 /// Where a sending socket attaches.
@@ -454,22 +465,28 @@ impl Lifecycle {
     }
 
     /// The outlet of a publisher's socket that has just attached, and the task that closes it.
-    /// `listening` is the address it listens on itself, `dials_own` whether it dials a
-    /// subscription of this service.
+    /// `listening` is the address it listens on itself, `local` the subscription of this service
+    /// it dials.
     pub(crate) fn outlet(
         &self,
         socket: Socket,
         listening: Option<WireEndpoint>,
-        dials_own: bool,
+        local: Option<Arc<Listener>>,
     ) -> Outlet {
         let (released, release) = oneshot::channel();
-        let dials_own = Arc::new(AtomicBool::new(dials_own));
+        let own = Arc::new(OnceLock::new());
+        if let Some(listener) = local {
+            let _ = own.set(OwnDial {
+                listener,
+                accepted_up_to: None,
+            });
+        }
         self.publishers.spawn_on(
             close_publisher(
                 socket.clone(),
                 release,
                 self.closing(),
-                Arc::clone(&dials_own),
+                Arc::clone(&own),
                 Arc::from(self.endpoint.address()),
             ),
             &self.runtime,
@@ -478,7 +495,7 @@ impl Lifecycle {
             socket,
             publishing: Some(Arc::new(Publishing {
                 address: StdMutex::new(listening),
-                dials_own,
+                own,
                 addresses: self.closing_sockets.clone(),
                 released,
             })),
@@ -604,7 +621,7 @@ impl Lifecycle {
         for slot in &listening {
             let gave_up = match slot.get().and_then(|attached| attached.socket.socket()) {
                 Some(outlet) => outlet.unlisten().await,
-                None => false,
+                None => None,
             };
             dials.push(gave_up);
         }
@@ -613,6 +630,7 @@ impl Lifecycle {
         // refused with the reason.
         let address = bind().await?;
         let listener = Arc::new(Listener {
+            closed: AtomicBool::new(false),
             address,
             subscription: subscription.to_owned(),
         });
@@ -772,6 +790,13 @@ pub(crate) struct Attachment {
     pub(crate) listening: Option<WireEndpoint>,
 }
 
+/// What a socket held when it gave its listener up to a subscription of this service.
+#[derive(Debug, Clone, Copy)]
+struct GaveUp {
+    /// See [`OwnDial::accepted_up_to`].
+    accepted_up_to: Option<u64>,
+}
+
 /// A sending socket, and what the publishers that send through it share.
 #[derive(Debug)]
 pub(crate) struct Outlet {
@@ -790,7 +815,7 @@ pub(crate) struct Outlet {
 struct Publishing {
     /// The address the socket listens on, until a subscription takes it over.
     address: StdMutex<Option<WireEndpoint>>,
-    dials_own: Arc<AtomicBool>,
+    own: Arc<OnceLock<OwnDial>>,
     /// The tracker of the sockets whose addresses whoever listens next waits for.
     addresses: TaskTracker,
     /// Sent once the last publisher has gone, with the token that holds the address's place in
@@ -803,13 +828,15 @@ struct Publishing {
 ///
 /// In a running service the socket delivers what it accepted for as long as that takes. A stop
 /// gives it [`CLOSE_LINGER`] more, counted from the stop, and what its peers have not taken by
-/// then is lost. A socket that dials a subscription of this service is not waited for: nobody
-/// reads it once the service stops.
+/// then is lost. A subscription of this service is not waited for: nobody reads it once the
+/// service stops. The one exception is a socket dropped while peers that dialed it are connected:
+/// its stop cannot tell what is queued for them from what is queued for the closed subscription,
+/// so it may wait out the limit for the latter.
 async fn close_publisher(
     socket: Socket,
     mut release: oneshot::Receiver<Option<TaskTrackerToken>>,
     closing: watch::Receiver<bool>,
-    dials_own: Arc<AtomicBool>,
+    own: Arc<OnceLock<OwnDial>>,
     endpoint: Arc<str>,
 ) {
     // A token sent after the stop stays in the channel, which lives as long as this task.
@@ -817,8 +844,24 @@ async fn close_publisher(
         address = &mut release => address.ok().flatten(),
         () = dial::shutdown(closing.clone()) => None,
     };
-    if *closing.borrow() && dials_own.load(Ordering::Acquire) {
-        return;
+    let own = own.get();
+    // Asked before the close begins, which leaves nothing to ask.
+    let only_own = match own {
+        Some(own) => !has_accepted_peer(&socket, own.accepted_up_to).await,
+        None => false,
+    };
+    if *closing.borrow()
+        && let Some(own) = own
+    {
+        // With no peer but its own subscription, or with that one still reading, the socket is
+        // left to deliver unwaited for.
+        if !(own.accepted_up_to.is_some() && own.listener.closed.load(Ordering::Acquire)) {
+            return;
+        }
+        // Drops what is queued for the closed subscription, and leaves the accepted peers.
+        if let Err(err) = socket.disconnect(own.listener.address.as_str()).await {
+            tracing::warn!(%endpoint, error = %err, "a publisher could not leave its subscription");
+        }
     }
     let abort = socket.clone();
     let mut close = pin!(socket.close_with_linger(None));
@@ -828,7 +871,8 @@ async fn close_publisher(
     };
     let ended = match ended {
         Some(ended) => ended,
-        None if dials_own.load(Ordering::Acquire) => return,
+        // The stop found the socket draining to its own subscription alone.
+        None if only_own => return,
         None => {
             if let Ok(ended) = timeout(CLOSE_LINGER, &mut close).await {
                 ended
@@ -849,6 +893,18 @@ async fn close_publisher(
     if let Err(err) = ended {
         tracing::warn!(%endpoint, error = %err, "a socket did not close cleanly");
     }
+}
+
+/// Whether a peer the socket accepted, one with an id up to `accepted_up_to`, is still there.
+async fn has_accepted_peer(socket: &Socket, accepted_up_to: Option<u64>) -> bool {
+    let Some(last) = accepted_up_to else {
+        return false;
+    };
+    socket.connections().await.is_ok_and(|peers| {
+        peers
+            .iter()
+            .any(|peer| !peer.ended && peer.connection_id <= last)
+    })
 }
 
 /// The last publisher to go hands its socket to [`close_publisher`], and the address of one that
@@ -879,19 +935,22 @@ impl Outlet {
         }
     }
 
-    /// Records that the socket dials a subscription of this service.
-    fn dial_own(&self) {
+    /// Records that the socket, which listened until now, dials `listener`.
+    fn dial_own(&self, listener: &Arc<Listener>, accepted_up_to: Option<u64>) {
         if let Some(publishing) = &self.publishing {
-            publishing.dials_own.store(true, Ordering::Release);
+            let _ = publishing.own.set(OwnDial {
+                listener: Arc::clone(listener),
+                accepted_up_to,
+            });
         }
     }
 
     /// Closes the listener the socket holds and waits until it has let its address go, so a
     /// subscription can bind it next. The socket stays open, with what it queued.
     ///
-    /// Answers whether this call gave the listener up: a publisher sharing the socket with one
+    /// Answers only the call that gave the listener up: a publisher sharing the socket with one
     /// that already did finds nothing left to close.
-    async fn unlisten(&self) -> bool {
+    async fn unlisten(&self) -> Option<GaveUp> {
         let listening = self.publishing.as_ref().and_then(|publishing| {
             publishing
                 .address
@@ -899,13 +958,19 @@ impl Outlet {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
         });
-        let Some(listening) = listening else {
-            return false;
-        };
+        let listening = listening?;
         if let Err(err) = self.socket.unbind(listening).await {
             tracing::warn!(error = %err, "a publisher's listener did not close cleanly");
         }
-        true
+        // Every peer the socket accepted is listed now, as the unbind closes those still in their
+        // handshake, and ids only grow, so the dial that follows gets a higher one.
+        let accepted_up_to = self
+            .socket
+            .connections()
+            .await
+            .ok()
+            .and_then(|peers| peers.iter().map(|peer| peer.connection_id).max());
+        Some(GaveUp { accepted_up_to })
     }
 }
 
@@ -992,12 +1057,14 @@ impl Attached {
         }
     }
 
-    /// Dials `listener`, the subscription that took the endpoint over, when `dials`, and from
-    /// then on reaches that subscription. A PUB waits for the subscription's filter, as at an
-    /// attach. A publisher sharing its socket with one that dials reaches the subscription
-    /// through that dial.
-    async fn rejoin(&self, listener: &Listener, dials: bool) {
-        if dials && let Some(outlet) = self.socket.socket() {
+    /// Dials `listener`, the subscription that took the endpoint over, when the socket `gave_up`
+    /// its own, and from then on reaches that subscription. A PUB waits for the subscription's
+    /// filter, as at an attach. A publisher sharing its socket with one that dials reaches the
+    /// subscription through that dial.
+    async fn rejoin(&self, listener: &Arc<Listener>, gave_up: Option<GaveUp>) {
+        if gave_up.is_some()
+            && let Some(outlet) = self.socket.socket()
+        {
             let before = outlet
                 .socket
                 .wait_subscribed(0, PEER_WINDOW)
@@ -1022,7 +1089,7 @@ impl Attached {
             }
         }
         if let Some(outlet) = self.socket.socket() {
-            outlet.dial_own();
+            outlet.dial_own(listener, gave_up.and_then(|gave_up| gave_up.accepted_up_to));
         }
         let _ = self.local.set(listener.subscription.clone());
     }
@@ -1074,6 +1141,7 @@ impl Drop for BoundSlot {
             return;
         };
         lifecycle.state.fetch_or(UNSUBSCRIBED, Ordering::Release);
+        self.listener.closed.store(true, Ordering::Release);
         let mut slot = lifecycle
             .listener
             .lock()
