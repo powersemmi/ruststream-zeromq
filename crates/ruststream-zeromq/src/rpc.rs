@@ -343,7 +343,7 @@ pub(crate) struct Router {
     /// Zero while the subscription that reads the ROUTER is open, then its place in the order in
     /// which the subscriptions closed.
     pub(crate) closed: Arc<AtomicU64>,
-    /// On an endpoint this broker dials, whether the requester there has gone.
+    /// On an endpoint this broker dials, whether an ended connection is still listed.
     pub(crate) departed: Option<Departed>,
 }
 

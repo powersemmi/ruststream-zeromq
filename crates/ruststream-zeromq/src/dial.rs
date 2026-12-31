@@ -175,12 +175,13 @@ impl Kept {
     }
 }
 
-/// Whether the requester a responder's ROUTER dialed has gone.
+/// Whether some connection of a responder's ROUTER has ended and is still listed.
 ///
 /// A connection that has ended stays listed while requests it brought wait for room in the receive
-/// queue, and for that long the client takes answers for it, which it then drops. The ROUTER has no
-/// other connection, so one flag speaks for all its requesters. It is kept for as long as the
-/// ROUTER, which answers after its subscription has closed too.
+/// queue, and for that long the client takes answers for it, which it then drops. The next
+/// requester may be connected beside it by then, so the flag refuses nothing by itself: it tells
+/// an answer to look at the list. It is kept for as long as the ROUTER, which answers after its
+/// subscription has closed too.
 #[derive(Debug)]
 pub(crate) struct Departed {
     ended: Arc<AtomicBool>,
@@ -199,8 +200,7 @@ impl Departed {
                 let Ok(peers) = socket.connections().await else {
                     return;
                 };
-                let gone = !peers.is_empty() && peers.iter().all(|peer| peer.ended);
-                told.store(gone, Ordering::Relaxed);
+                told.store(peers.iter().any(|peer| peer.ended), Ordering::Relaxed);
                 if socket.connections_changed(seen).await.is_err() {
                     return;
                 }
@@ -212,8 +212,19 @@ impl Departed {
         }
     }
 
-    pub(crate) fn is_gone(&self) -> bool {
+    pub(crate) fn has_ended(&self) -> bool {
         self.ended.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+impl Departed {
+    /// The flag up, with no watch that could lower it.
+    pub(crate) fn raised() -> Self {
+        Self {
+            ended: Arc::new(AtomicBool::new(true)),
+            watch: tokio::spawn(std::future::ready(())).abort_handle(),
+        }
     }
 }
 
