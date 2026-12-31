@@ -108,9 +108,9 @@ struct State {
     turn: usize,
     log: HashMap<String, Vec<RawMessage>>,
     peers: HashMap<Bytes, Peer>,
-    /// The number of the responder subscription opened last, as a ROUTER's: what an answer to
-    /// an anonymous peer has to carry.
-    responder: Option<u64>,
+    /// The responder subscriptions answers go through, each by its id and its number, as a
+    /// ROUTER's: an answer to an anonymous peer has to carry one of the numbers.
+    responders: Vec<(u64, u64)>,
 }
 
 /// One broker's in-process transport: its subscriptions, the peers its requests wait at, and a
@@ -270,9 +270,13 @@ impl Bus {
         reached
     }
 
-    /// Takes the number of the responder subscription answers go through from now on.
-    pub(crate) fn answer_through(&self, number: u64) {
-        self.state().responder = Some(number);
+    /// Lets answers go through the responder subscription at `registration`, numbered `number`. It
+    /// takes the place of those that have closed.
+    pub(crate) fn answer_through(&self, number: u64, registration: &Registration) {
+        let mut state = self.state();
+        let open: Vec<_> = state.subscriptions.iter().map(|sub| sub.id).collect();
+        state.responders.retain(|(id, _)| open.contains(id));
+        state.responders.push((registration.id, number));
     }
 
     /// Answers the peer whose identity leads `frames`, the way a ROUTER routes a reply: to a
@@ -282,8 +286,8 @@ impl Bus {
     /// # Errors
     ///
     /// Returns [`ZmqError::Send`] in the ROUTER's own words when no peer carries the identity,
-    /// and, with the frames, when `asked` is not the number of the responder subscription open
-    /// now.
+    /// and, with the frames, when `asked` is the number of no responder subscription answers go
+    /// through.
     pub(crate) fn reply<Env: Envelope>(
         &self,
         envelope: &Env,
@@ -292,7 +296,8 @@ impl Bus {
         frames: WireMessage,
     ) -> Result<(), Unsent> {
         let mut state = self.state();
-        if asked.is_some_and(|asked| state.responder != Some(asked)) {
+        let known = |asked| state.responders.iter().any(|(_, number)| *number == asked);
+        if asked.is_some_and(|asked| !known(asked)) {
             return Err(SendFailure::OtherSocket(frames).into_unsent(destination));
         }
         let mut frames = frames;

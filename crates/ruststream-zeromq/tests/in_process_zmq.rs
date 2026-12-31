@@ -468,6 +468,27 @@ async fn an_answer_for_another_subscription_is_refused_in_process() {
     assert!(refused.contains(OTHER_SOCKET), "{refused}");
 }
 
+/// Two responders that dial one endpoint take its requests in turn, and both answer, as over
+/// sockets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responders_that_dial_one_peer_each_answer_it_in_process() {
+    let connected = ZmqRpc::new(ZmqEndpoint::connect("tcp://127.0.0.1:5557"))
+        .connect_in_process()
+        .await
+        .expect("connects in process");
+    let mut first = connected.subscribe("first").await.expect("subscribes");
+    let mut second = connected.subscribe("second").await.expect("subscribes");
+    for _ in 0..2 {
+        connected.inject(OutgoingMessage::new("ask", b"{}".as_slice()));
+    }
+
+    let publisher = connected.publisher();
+    for request in [next(&mut first).await, next(&mut second).await] {
+        let to = request.headers().reply_to().expect("addressed");
+        assert_eq!(publish_to(&publisher, to).await, "sent");
+    }
+}
+
 /// What publishing `b"{}"` to `address` does: the refusal, with the message checked to have come
 /// back, or a word for what happened instead.
 async fn publish_to(publisher: &ZmqRpcPublisher, address: &str) -> String {
