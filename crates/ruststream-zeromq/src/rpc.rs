@@ -90,16 +90,19 @@ pub mod prelude {
     pub use super::{Publish, Request, ZmqRpc};
 }
 
-use std::fmt;
+use std::collections::hash_map::RandomState;
+use std::fmt::{self, Write as _};
 use std::future::{Future, ready};
+use std::hash::BuildHasher;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::Stream;
 use futures::lock::Mutex;
+use omq_tokio::message::is_generated_identity;
 use omq_tokio::{Message, Socket, SocketType};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
@@ -117,7 +120,8 @@ use tokio::sync::OnceCell;
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
 use crate::common::{
-    DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Read, SharedLifecycle, WireSubscriber,
+    DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, OTHER_SOCKET, Read, SharedLifecycle,
+    WireSubscriber,
 };
 use crate::endpoint::{Endpoint, EndpointRole, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frame, Frames, Pattern};
@@ -143,26 +147,49 @@ pub(crate) const CORRELATION_ID_HEADER: &str = "correlation-id";
 #[cfg(feature = "asyncapi")]
 pub(crate) const REPLY_ADDRESS_LOCATION: &str = "$message.header#/reply-to";
 
-/// Builds the reply destination addressing one requesting peer.
+/// Builds the reply destination addressing one requesting peer of the ROUTER numbered `router`.
 ///
-/// The responder's ROUTER derives `identity` from the peer that sent the request, over a socket and
-/// in process alike.
-pub(crate) fn reply_address(identity: &[u8]) -> String {
-    format!("{REPLY_PREFIX}{}", hex_encode(identity))
+/// The ROUTER derives `identity` from the peer that sent the request, over a socket and in process
+/// alike. A peer that named no identity is numbered by the ROUTER, and every ROUTER counts from
+/// zero, so its address carries the ROUTER's own number too: `zmq-reply:<number>.<identity>`. A
+/// named peer is the same peer on every ROUTER: `zmq-reply:<identity>`. Both parts are hex, so the
+/// dot tells the two apart whatever a peer calls itself.
+pub(crate) fn reply_address(identity: &[u8], router: u64) -> String {
+    let mut address = String::with_capacity(REPLY_PREFIX.len() + 17 + identity.len() * 2);
+    address.push_str(REPLY_PREFIX);
+    if is_generated_identity(identity) {
+        let _ = write!(address, "{router:016x}.");
+    }
+    hex_encode(&mut address, identity);
+    address
 }
 
-/// Mints the correlation id a request carries when the caller supplied none.
+/// The ROUTER number an address carries, if it carries one, and the identity it addresses.
+fn parse_reply_address(address: &str) -> Option<(Option<u64>, Vec<u8>)> {
+    let (router, identity) = match address.split_once('.') {
+        Some((router, identity)) => (Some(u64::from_str_radix(router, 16).ok()?), identity),
+        None => (None, address),
+    };
+    Some((router, hex_decode(identity)?))
+}
+
+/// A number no earlier call is likely to have answered, from the keys the standard library seeds
+/// its hash maps with.
+pub(crate) fn random_number() -> u64 {
+    RandomState::new().hash_one(0_u8)
+}
+
+/// Mints the correlation id a request carries when the caller supplied none: a random number of
+/// the process, then a counter.
 pub(crate) fn new_correlation_id() -> String {
-    format!("req-{}-{}", std::process::id(), hex_encode(&rand_suffix()))
+    static PROCESS: LazyLock<u64> = LazyLock::new(random_number);
+    format!("req-{:016x}-{:016x}", *PROCESS, next_sequence())
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
+fn hex_encode(out: &mut String, bytes: &[u8]) {
     for b in bytes {
         let _ = write!(out, "{b:02x}");
     }
-    out
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
@@ -268,15 +295,21 @@ pub(crate) struct RpcShared {
 /// Without the `testing` feature it is the send half itself: one variant, no tag, no branch.
 #[derive(Clone)]
 enum ReplyRoute {
-    /// The responder's ROUTER send half; empty between a responder closing and the next one
-    /// opening.
-    Router(Arc<Mutex<Option<Socket>>>),
+    /// The responder's ROUTER send half; empty until the first one has attached.
+    Router(Arc<Mutex<Option<Router>>>),
     #[cfg(feature = "testing")]
     InProcess(Arc<Bus>),
 }
 
 #[cfg(not(feature = "testing"))]
-const _: () = assert!(size_of::<ReplyRoute>() == size_of::<Arc<Mutex<Option<Socket>>>>());
+const _: () = assert!(size_of::<ReplyRoute>() == size_of::<Arc<Mutex<Option<Router>>>>());
+
+/// A ROUTER replies go through, with the number the addresses of its anonymous peers carry. The
+/// two share one lock, so no other ROUTER gets between comparing the number and sending.
+pub(crate) struct Router {
+    pub(crate) socket: Socket,
+    pub(crate) number: u64,
+}
 
 impl fmt::Debug for RpcShared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -612,8 +645,11 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
         if let Some(bus) = self.shared.lifecycle.in_process_bus() {
             let held = self.shared.lifecycle.attach_in_process(name).await?;
             let envelope = self.envelope.clone();
-            let (rx, registration) =
-                bus.subscribe(name, move |message| read_request(&envelope, message));
+            let number = random_number();
+            let (rx, registration) = bus.subscribe(name, move |message| {
+                read_request(&envelope, number, message)
+            });
+            bus.answer_through(number);
             let _ = self
                 .shared
                 .router_tx
@@ -648,8 +684,14 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
             .router_tx
             .get_or_init(async || ReplyRoute::Router(Arc::new(Mutex::new(None))))
             .await;
+        let number = random_number();
         match route {
-            ReplyRoute::Router(router) => *router.lock().await = Some(socket.clone()),
+            ReplyRoute::Router(router) => {
+                *router.lock().await = Some(Router {
+                    socket: socket.clone(),
+                    number,
+                });
+            }
             // A socket subscription never opens on a broker connected in process.
             #[cfg(feature = "testing")]
             ReplyRoute::InProcess(_) => {}
@@ -661,6 +703,7 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
                     socket,
                     reader: Requests {
                         envelope: self.envelope.clone(),
+                        router: number,
                     },
                     _held: held,
                 },
@@ -672,13 +715,15 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
 /// The reader of a responder's ROUTER: each message is a request behind its peer's identity.
 pub(crate) struct Requests<Env> {
     envelope: Env,
+    /// The number of the ROUTER read here.
+    router: u64,
 }
 
 impl<Env: Envelope> Read for Requests<Env> {
     type Item = ZmqRequest<Env>;
 
     fn read(&self, frames: Message) -> Option<Result<ZmqRequest<Env>, ZmqError>> {
-        read_request(&self.envelope, frames)
+        read_request(&self.envelope, self.router, frames)
     }
 }
 
@@ -687,6 +732,7 @@ impl<Env: Envelope> Read for Requests<Env> {
 /// with no identity frame is skipped.
 pub(crate) fn read_request<Env: Envelope>(
     envelope: &Env,
+    router: u64,
     mut frames: Message,
 ) -> Option<Result<ZmqRequest<Env>, ZmqError>> {
     let identity = Frame::from(frames.pop_front_payload()?);
@@ -697,7 +743,7 @@ pub(crate) fn read_request<Env: Envelope>(
     }
     Some(
         envelope::read(envelope, Pattern::DealerRouter, frames)
-            .map(|message| ZmqRequest::new(message, identity)),
+            .map(|message| ZmqRequest::new(message, identity, router)),
     )
 }
 
@@ -713,6 +759,12 @@ pub(crate) fn read_request<Env: Envelope>(
 /// handle and [`Str`] checks it is text, so answering costs a reference count rather than a copy.
 /// An answer whose requester has gone is refused with [`ZmqError::Send`], naming the reply address:
 /// the ROUTER holds no peer under that identity.
+///
+/// A requester that named no identity, as this crate's own does, is addressed by the number the
+/// ROUTER gave it, so its address also carries a number of that ROUTER. An answer through another
+/// one, opened since on this connection, after a restart or in another replica, is refused with
+/// [`ZmqError::Send`] and comes back with the error. A requester that named its connection is
+/// addressed by its name, on any ROUTER it has connected to.
 ///
 /// A service sends requests through [`ZmqRpcRequest`](crate::ZmqRpcRequest). This publisher also
 /// carries the deprecated [`RequestReply`]: a request goes out over a DEALER socket of its own and
@@ -831,11 +883,12 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
 
     /// # Errors
     ///
-    /// Returns [`ZmqError::Send`] when the requester has gone, or when it does not read its
-    /// answers. An answer to a full queue waits up to five seconds for room. A requester whose
-    /// queue had none for that long is marked, and until it has room again further answers to it
-    /// fail at once. An answer to a requester that does not read comes back with the error; one
-    /// whose requester has gone does not.
+    /// Returns [`ZmqError::Send`] when the requester has gone, when it does not read its
+    /// answers, or when its address is that of another responder socket. An answer to a full
+    /// queue waits up to five seconds for room. A requester whose queue had none for that long is
+    /// marked, and until it has room again further answers to it fail at once. An answer to a
+    /// requester that does not read comes back with the error; one whose requester has gone does
+    /// not.
     ///
     /// # Cancel safety
     ///
@@ -860,13 +913,22 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
             };
             return Err(PublishMessageError::with_message(refused, msg));
         };
-        let Some(identity) = hex_decode(identity_hex) else {
+        let Some((asked, identity)) = parse_reply_address(identity_hex) else {
             let refused = ZmqError::Send {
                 name: msg.name().to_owned(),
                 reason: "malformed reply address".to_owned(),
             };
             return Err(PublishMessageError::with_message(refused, msg));
         };
+        // An anonymous peer is named only by its ROUTER's number: without one, the address could
+        // be anyone's.
+        if asked.is_none() && is_generated_identity(&identity) {
+            let refused = ZmqError::Send {
+                name: msg.name().to_owned(),
+                reason: OTHER_SOCKET.to_owned(),
+            };
+            return Err(PublishMessageError::with_message(refused, msg));
+        }
         let Some(router) = shared.router_tx.get() else {
             let refused = ZmqError::Send {
                 name: msg.name().to_owned(),
@@ -885,31 +947,25 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
             Some(Bytes::from(identity)),
             ("reply", &headers, payload.freeze()),
         )?;
-        match router {
+        let sent = match router {
+            // The ROUTER keeps a queue per requester; a full one is waited on outside the lock,
+            // for a limited time.
             ReplyRoute::Router(router) => {
-                // The ROUTER keeps a queue per requester; a full one is waited on outside the
-                // lock, for a limited time.
-                let sent = shared
+                shared
                     .stalled
-                    .answer(router.lock().await, name, message)
-                    .await;
-                sent.map_err(|mut unsent| {
-                    // The identity frame addresses the peer and is no part of the envelope.
-                    if let Some(frames) = &mut unsent.frames {
-                        frames.pop_front_payload();
-                    }
-                    envelope::hand_back(
-                        &self.envelope,
-                        Pattern::DealerRouter,
-                        name,
-                        headers,
-                        unsent,
-                    )
-                })
+                    .answer(router.lock().await, asked, name, message)
+                    .await
             }
             #[cfg(feature = "testing")]
-            ReplyRoute::InProcess(bus) => Ok(bus.reply(&self.envelope, name, message)?),
-        }
+            ReplyRoute::InProcess(bus) => bus.reply(&self.envelope, asked, name, message),
+        };
+        sent.map_err(|mut unsent| {
+            // The identity frame addresses the peer and is no part of the envelope.
+            if let Some(frames) = &mut unsent.frames {
+                frames.pop_front_payload();
+            }
+            envelope::hand_back(&self.envelope, Pattern::DealerRouter, name, headers, unsent)
+        })
     }
 }
 
@@ -980,20 +1036,19 @@ pub(crate) fn answers<Env: Envelope>(reply: &ZmqMessage<Env>, correlation: Optio
     correlation.is_none_or(|correlation| reply.headers().correlation_id() == Some(correlation))
 }
 
-/// A peer identity no other peer of this process carries, standing in for the random identity a
-/// DEALER greets with.
+/// A peer identity no other peer of this process carries, standing in for the one a ROUTER makes
+/// up for a DEALER that names none, in its form.
 #[cfg(feature = "testing")]
 pub(crate) fn peer_identity() -> Bytes {
-    Bytes::copy_from_slice(&rand_suffix())
+    let mut identity = [0_u8; 9];
+    identity[1..].copy_from_slice(&next_sequence().to_be_bytes());
+    Bytes::copy_from_slice(&identity)
 }
 
-/// A per-request unique suffix without a randomness dependency: the next value of a counter this
-/// process shares, as eight big-endian bytes.
-fn rand_suffix() -> [u8; 8] {
-    use std::sync::atomic::AtomicU64;
+/// The next value of a counter this process shares.
+fn next_sequence() -> u64 {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    seq.to_be_bytes()
+    SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The publish policy for [`ZmqRpcPublisher`].
@@ -1172,7 +1227,7 @@ mod tests {
 
     use ruststream::{BatchSubscriber, Subscriber};
 
-    use super::ZmqRpcSubscriber;
+    use super::{ZmqRpcSubscriber, new_correlation_id};
     use crate::ZmqSubscriber;
 
     fn batches<S: BatchSubscriber>() {}
@@ -1186,5 +1241,24 @@ mod tests {
     fn the_one_way_patterns_batch_and_the_responder_only_delivers() {
         batches::<ZmqSubscriber>();
         delivers::<ZmqRpcSubscriber>();
+    }
+
+    /// Every container runs its service as process 1, so a process number tells two clients
+    /// apart no better than a counter from zero does: the part before the counter is random,
+    /// one per process.
+    #[test]
+    fn a_correlation_id_starts_with_a_random_part_of_the_process() {
+        let ids = [new_correlation_id(), new_correlation_id()];
+        let parts: Vec<_> = ids
+            .iter()
+            .map(|id| id.split('-').collect::<Vec<_>>())
+            .collect();
+        for part in &parts {
+            assert_eq!(part.len(), 3, "{ids:?}");
+            assert_eq!(part[0], "req");
+            assert_eq!(part[1].len(), 16, "no process number: {ids:?}");
+        }
+        assert_eq!(parts[0][1], parts[1][1]);
+        assert_ne!(parts[0][2], parts[1][2]);
     }
 }

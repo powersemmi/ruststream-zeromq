@@ -16,6 +16,7 @@ use omq_tokio::{Message, Socket, TrySendError};
 use tokio::time::timeout;
 
 use crate::common::{PEER_WINDOW, SendFailure, Unsent};
+use crate::rpc::Router;
 
 /// The requesters marked as not reading.
 pub(crate) struct Stalled {
@@ -42,7 +43,8 @@ impl Stalled {
         }
     }
 
-    /// Hands `message`, an answer behind its requester's identity, to the ROUTER in `guard`.
+    /// Hands `message`, an answer behind its requester's identity, to the ROUTER in `guard`. An
+    /// answer whose address carries `asked`, another ROUTER's number, is refused.
     ///
     /// A queue with room takes it at once. A full one is waited on for the limit, outside the
     /// lock, unless its requester is marked already.
@@ -52,14 +54,19 @@ impl Stalled {
     /// Cancel-safe: the client takes a message whole or not at all.
     pub(crate) async fn answer(
         &self,
-        guard: SocketGuard<'_, Option<Socket>>,
+        guard: SocketGuard<'_, Option<Router>>,
+        asked: Option<u64>,
         name: &str,
         message: Message,
     ) -> Result<(), Unsent> {
-        let Some(socket) = guard.as_ref() else {
+        let Some(router) = guard.as_ref() else {
             let gone = SendFailure::Wire("no responder subscription is attached".to_owned());
             return Err(gone.into_unsent(name));
         };
+        if asked.is_some_and(|asked| asked != router.number) {
+            return Err(SendFailure::OtherSocket(message).into_unsent(name));
+        }
+        let socket = &router.socket;
         let marked = (self.marked.load(Ordering::Relaxed) != 0).then(|| identity(&message));
         let failure = match socket.try_send(message) {
             Ok(()) => {
@@ -149,7 +156,7 @@ mod tests {
     const LIMIT: Duration = Duration::from_millis(200);
 
     struct Responder {
-        router: SocketMutex<Option<Socket>>,
+        router: SocketMutex<Option<Router>>,
         address: String,
     }
 
@@ -164,13 +171,17 @@ mod tests {
                 .await
                 .expect("the ROUTER binds");
             Self {
-                router: SocketMutex::new(Some(router)),
+                router: SocketMutex::new(Some(Router {
+                    socket: router,
+                    number: 0,
+                })),
                 address,
             }
         }
 
         async fn router(&self) -> Socket {
-            self.router.lock().await.clone().expect("attached")
+            let router = self.router.lock().await;
+            router.as_ref().expect("attached").socket.clone()
         }
 
         /// A requester that has said hello and reads nothing, and the identity it is known by.
@@ -189,7 +200,7 @@ mod tests {
         async fn answer(&self, stalled: &Stalled, requester: &Bytes) -> Result<(), Unsent> {
             let message = Message::multipart([requester.clone(), vec![0; 64 * 1024].into()]);
             stalled
-                .answer(self.router.lock().await, "answer", message)
+                .answer(self.router.lock().await, None, "answer", message)
                 .await
         }
 
