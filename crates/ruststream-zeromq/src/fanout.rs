@@ -745,11 +745,12 @@ async fn attach(lifecycle: &SharedLifecycle, deadline: Instant) -> Result<Attach
                 source: box_err(err),
             })?;
     }
-    let local = attachment
-        .local
+    let dialed = attachment.local;
+    let local = dialed
+        .as_ref()
         .map(|listener| listener.subscription.clone());
     let listens = attachment.listening.is_some();
-    let outlet = lifecycle.outlet(socket, attachment.listening, local.is_some());
+    let outlet = lifecycle.outlet(socket, attachment.listening, dialed);
     Ok(Attached::new(Sender::Socket(outlet), local, listens, true))
 }
 

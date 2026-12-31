@@ -13,12 +13,13 @@ use futures::StreamExt;
 use omq_tokio::{Context as Zmq, Options, Socket, SocketType};
 use ruststream::prelude::*;
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Subscribe, Subscriber,
+    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, PublishPolicy, Subscribe, Subscriber,
 };
 use ruststream_zeromq::{
-    ConnectedZmqFanout, ConnectedZmqQueue, ZmqEndpoint, ZmqError, ZmqFanout, ZmqQueue,
+    ConnectedZmqFanout, ConnectedZmqQueue, ZmqEndpoint, ZmqError, ZmqFanout, ZmqFanoutPublish,
+    ZmqQueue, ZmqQueuePublish,
 };
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
@@ -650,4 +651,207 @@ async fn a_publish_whose_attach_the_stop_overtakes_gets_its_message_back() {
     let publisher = connected.publisher();
     assert_returned_by_an_attach_the_stop_overtook(connected, publisher, "events", "fan-out").await;
     drop(subscriber);
+}
+
+/// A publisher listens, readers of other processes dial it, and only then does this service open
+/// its own subscription, which the publisher dials from then on. The readers it accepted are still
+/// waited for, though its own subscription is not.
+#[test]
+fn a_stop_delivers_to_the_readers_a_publisher_accepted_before_it_dialed_its_own_subscription() {
+    for keep in [true, false] {
+        let at = address();
+        let runtime = service_runtime();
+        let readers: Vec<_> = (0..2)
+            .map(|_| Reader::start(ZmqFanout::new(ZmqEndpoint::connect(at.clone())), "events"))
+            .collect();
+        let held = runtime.block_on(async {
+            let connected = ZmqFanout::new(ZmqEndpoint::bind(at))
+                .connect()
+                .await
+                .expect("connects");
+            let publisher = connected.publisher();
+            for reader in &readers {
+                warm_up(&publisher, "events", reader).await;
+            }
+            let own = connected.subscribe("events").await.expect("subscribes");
+            drop(own);
+            for n in 0..SMALL {
+                publish(&publisher, "events", n, 100).await;
+            }
+            publish(&publisher, "events", SMALL, LARGE).await;
+            let held = keep.then_some(publisher);
+            // A dropped publisher is gone well before the stop, as a handler's is.
+            sleep(Duration::from_millis(100)).await;
+            stop_time(connected).await;
+            held
+        });
+        drop(runtime);
+        drop(held);
+        for reader in &readers {
+            let got = reader.arrived(SMALL + 1).len() as u64;
+            assert_eq!(got, SMALL + 1, "publisher held: {keep}");
+        }
+        pause(Duration::from_millis(200));
+    }
+}
+
+/// The same publisher with nothing queued for anyone but the subscription of its own service,
+/// which has closed: the stop does not wait.
+#[test]
+fn a_stop_does_not_wait_for_what_only_a_closed_own_subscription_was_sent() {
+    let at = address();
+    let runtime = service_runtime();
+    let reader = Reader::start(ZmqQueue::new(ZmqEndpoint::connect(at.clone())), "jobs");
+    let took = runtime.block_on(async {
+        let connected = ZmqQueue::new(ZmqEndpoint::bind(at))
+            .connect()
+            .await
+            .expect("connects");
+        let publisher = connected.publisher();
+        warm_up(&publisher, "jobs", &reader).await;
+        sleep(Duration::from_millis(200)).await;
+        drop(reader);
+        let own = connected.subscribe("jobs").await.expect("subscribes");
+        drop(own);
+        sleep(Duration::from_millis(200)).await;
+        for n in 0..SMALL {
+            publish(&publisher, "jobs", n, 100).await;
+        }
+        drop(publisher);
+        sleep(Duration::from_millis(100)).await;
+        stop_time(connected).await
+    });
+    assert!(took < AT_ONCE, "the stop took {took:?}");
+}
+
+/// How many times a publisher listens, its own subscription takes over, and both go.
+const CYCLES: usize = 100;
+
+/// Publishes until the subscription of the same service has a message, which shows the publisher
+/// dials it: a PUB drops what it sends before the subscription's filter arrives.
+// Driven by the test's own runtime.
+#[allow(clippy::future_not_send)]
+async fn reach_own<P, S>(publisher: &P, mut own: S, name: &str)
+where
+    P: Publisher<Payload = ruststream::Take>,
+    S: Subscriber,
+{
+    let mut stream = std::pin::pin!(own.stream());
+    loop {
+        publish(publisher, name, 0, 16).await;
+        if let Ok(delivery) = timeout(Duration::from_millis(50), stream.next()).await {
+            delivery.expect("open").expect("a delivery");
+            return;
+        }
+    }
+}
+
+/// Waits until the runtime has `expected` tasks.
+async fn tasks_settle(expected: usize) {
+    let alive = || Handle::current().metrics().num_alive_tasks();
+    let settled = timeout(Duration::from_secs(10), async {
+        while alive() != expected {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(settled.is_ok(), "{} tasks, {expected} before", alive());
+}
+
+/// A publisher that listened on the endpoint and then dialed its own service's subscription
+/// leaves nothing behind once both are dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_publishers_of_a_running_service_leave_no_task_behind() {
+    let queue = ZmqQueue::new(ZmqEndpoint::bind(address()))
+        .connect()
+        .await
+        .expect("connects");
+    let fan_out = ZmqFanout::new(ZmqEndpoint::bind(address()))
+        .connect()
+        .await
+        .expect("connects");
+    let before = Handle::current().metrics().num_alive_tasks();
+    for _ in 0..CYCLES {
+        let publisher = ZmqQueuePublish.pair(&queue).await.expect("pairs");
+        let own = queue.subscribe("jobs").await.expect("subscribes");
+        reach_own(&publisher, own, "jobs").await;
+        drop(publisher);
+        let publisher = ZmqFanoutPublish.pair(&fan_out).await.expect("pairs");
+        let own = fan_out.subscribe("events").await.expect("subscribes");
+        reach_own(&publisher, own, "events").await;
+        drop(publisher);
+    }
+    tasks_settle(before).await;
+    queue.shutdown().await.expect("the stop succeeds");
+    fan_out.shutdown().await.expect("the stop succeeds");
+}
+
+/// What a dropped publisher had queued for its closed own subscription goes to the next one on
+/// the address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_queued_for_a_closed_own_subscription_reaches_the_next_one() {
+    let connected = ZmqQueue::new(ZmqEndpoint::bind(address()))
+        .connect()
+        .await
+        .expect("connects");
+    let publisher = ZmqQueuePublish.pair(&connected).await.expect("pairs");
+    drop(connected.subscribe("jobs").await.expect("subscribes"));
+    // The socket notices that the connection has gone.
+    sleep(Duration::from_millis(200)).await;
+    publish(&publisher, "jobs", 7, 16).await;
+    drop(publisher);
+    // A dropped publisher is gone well before the next subscription opens.
+    sleep(Duration::from_millis(200)).await;
+    let mut next = connected.subscribe("jobs").await.expect("subscribes");
+    let mut stream = std::pin::pin!(next.stream());
+    let delivery = timeout(QUIET, stream.next()).await.expect("a delivery");
+    let delivery = delivery.expect("open").expect("a delivery");
+    assert_eq!(number(delivery.payload()), 7);
+}
+
+/// A publisher dropped while a peer it accepted still has messages to take is waited for, up to
+/// the limit, though its own subscription took the endpoint over since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_waits_for_the_accepted_readers_of_a_dropped_publisher() {
+    let at = address();
+    let connected = ZmqQueue::new(ZmqEndpoint::bind(at.clone()))
+        .connect()
+        .await
+        .expect("connects");
+    let publisher = ZmqQueuePublish.pair(&connected).await.expect("pairs");
+    let peer = unread(SocketType::Pull, true, &at).await;
+    fill(&publisher, "jobs", "accepted").await;
+    drop(connected.subscribe("jobs").await.expect("subscribes"));
+    drop(publisher);
+    // A dropped publisher is gone well before the stop, as a handler's is.
+    sleep(Duration::from_millis(100)).await;
+    let took = stop_time(connected).await;
+    assert!(took > AT_ONCE, "the stop took {took:?}");
+    drop(peer);
+}
+
+/// A direct `shutdown()` while the subscription is still open takes nothing from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_takes_nothing_queued_for_an_own_subscription_that_is_open() {
+    let at = address();
+    let connected = ZmqFanout::new(ZmqEndpoint::bind(at))
+        .connect()
+        .await
+        .expect("connects");
+    let publisher = connected.publisher();
+    publish(&publisher, "events", WARM, 16).await;
+    let mut own = connected.subscribe("events").await.expect("subscribes");
+    for n in 0..SMALL {
+        publish(&publisher, "events", n, 100).await;
+    }
+    publish(&publisher, "events", SMALL, LARGE).await;
+    drop(publisher);
+    let took = stop_time(connected).await;
+    assert!(took < AT_ONCE, "the stop took {took:?}");
+    let mut stream = std::pin::pin!(own.stream());
+    let mut got = BTreeSet::new();
+    while got.len() as u64 <= SMALL {
+        let next = timeout(QUIET, stream.next()).await.expect("a delivery");
+        got.insert(number(next.expect("open").expect("a delivery").payload()));
+    }
 }
