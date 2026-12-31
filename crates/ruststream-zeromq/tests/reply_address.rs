@@ -198,8 +198,8 @@ async fn an_answer_through_another_responder_is_refused() {
     );
 }
 
-/// An address an earlier version of the crate wrote carries no number, and may have lain in a
-/// queue since.
+/// An address of a numbered requester that carries no ROUTER number names no socket, and every
+/// ROUTER may have given that identity out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_address_without_a_number_is_refused() {
     let (connected, mut subscriber) = responder(NoOp).await;
@@ -207,7 +207,7 @@ async fn an_address_without_a_number_is_refused() {
     let _pending = ask(&asking, b"ask").await;
     let request = next(&mut subscriber).await;
 
-    let bare = "zmq-reply:000000000000000000";
+    let bare = "zmq-reply:0000000001";
     assert_refused(answer(&connected.publisher(), &request, bare, b"for whom").await);
 }
 

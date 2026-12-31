@@ -202,9 +202,18 @@ mod tests {
 
         /// A requester that has said hello and reads nothing, and the identity it is known by.
         async fn requester(&self) -> (Socket, Bytes) {
+            self.requester_called(Bytes::new()).await
+        }
+
+        /// As [`requester`](Self::requester), declaring `name`; the ROUTER numbers one that
+        /// declares none.
+        async fn requester_called(&self, name: Bytes) -> (Socket, Bytes) {
             let peer = Context::current().socket(
                 SocketType::Dealer,
-                Options::default().recv_hwm(1).linger(Duration::ZERO),
+                Options::default()
+                    .recv_hwm(1)
+                    .linger(Duration::ZERO)
+                    .identity(name),
             );
             peer.connect(self.address.as_str()).await.expect("dials");
             peer.send(Message::single("hello")).await.expect("sends");
@@ -286,15 +295,17 @@ mod tests {
         .expect("the mark is cleared");
     }
 
-    /// Two ROUTERs number their requesters alike, and one that does not read costs the other
-    /// ROUTER's requester nothing: its full queue is still waited on.
+    /// Two ROUTERs can know their requesters by the same identity, and one that does not read
+    /// costs the other ROUTER's requester nothing: its full queue is still waited on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_mark_is_of_one_router() {
         let one = Responder::bound(LIMIT).await;
         let two = Responder::bound(LIMIT).await;
-        let (_first, marked) = one.requester().await;
-        let (_second, other) = two.requester().await;
-        assert_eq!(marked, other, "both are numbered alike");
+        // Of the form a ROUTER numbers with, which is the form an answer names its ROUTER for.
+        let number = Bytes::from_static(&[0, 0, 0, 0, 1]);
+        let (_first, marked) = one.requester_called(number.clone()).await;
+        let (_second, other) = two.requester_called(number).await;
+        assert_eq!(marked, other, "both are known alike");
         let added = two.router.lock().await.pop().map(|router| Router {
             number: 1,
             ..router
