@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::lock::MutexGuard as SocketGuard;
-use omq_tokio::{Message, Socket, TrySendError};
+use omq_tokio::{Error, Message, Socket, TrySendError};
 use tokio::time::timeout;
 
 use crate::common::{PEER_WINDOW, SendFailure, Unsent};
@@ -54,6 +54,13 @@ impl Stalled {
             Ok(Ok(())) => {
                 self.unmark(&requester);
                 return Ok(());
+            }
+            // A reopening or a stop closed the ROUTER before it took the answer.
+            Ok(Err(Error::Closed)) => {
+                return Err(Unsent {
+                    frames: Some(message),
+                    ..SendFailure::Closed.into_unsent(name)
+                });
             }
             Ok(Err(err)) => SendFailure::Wire(err.to_string()),
             Err(_elapsed) => {
@@ -104,8 +111,8 @@ pub(crate) async fn answer(
     message: Message,
 ) -> Result<(), Unsent> {
     let Some(last) = guard.last() else {
-        let gone = SendFailure::Wire("no responder subscription is attached".to_owned());
-        return Err(gone.into_unsent(name));
+        // A reopening that waits for the closing ROUTER, or a stop, has emptied the list.
+        return Err(SendFailure::NoResponder(message).into_unsent(name));
     };
     let router = asked.map_or(Some(last), |asked| {
         guard.iter().find(|router| router.number == asked)
@@ -335,5 +342,34 @@ mod tests {
         let ended = timeout(HUNG, waiting).await.expect("the wait ends");
         assert!(ended.is_err(), "nobody is there to take the answer");
         assert_eq!(marks(&responder.stalled), Vec::<Bytes>::new());
+    }
+
+    /// A reopening and a stop close the ROUTER under an answer that waits for room: refused, it
+    /// comes back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_that_waits_comes_back_when_the_router_closes() {
+        // Far longer than the test waits: only the close can end the wait in time.
+        let responder = Responder::bound(HUNG * 4).await;
+        let (_peer, requester) = responder.requester().await;
+        let began = Instant::now();
+        let waiting = loop {
+            assert!(began.elapsed() < HUNG, "the queue never filled");
+            let mut answer = Box::pin(responder.answer(&requester));
+            match poll!(&mut answer) {
+                Poll::Ready(taken) => assert!(taken.is_ok(), "nothing is refused"),
+                Poll::Pending => break answer,
+            }
+            yield_now().await;
+        };
+        let router = responder.router().await;
+        router
+            .close_with_linger(Some(LIMIT))
+            .await
+            .expect("the ROUTER closes");
+        let refused = timeout(HUNG, waiting)
+            .await
+            .expect("the wait ends")
+            .expect_err("the ROUTER is closed");
+        assert!(refused.frames.is_some(), "the answer comes back");
     }
 }

@@ -121,8 +121,8 @@ use tokio::sync::OnceCell;
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
 use crate::common::{
-    Closer, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, OTHER_SOCKET, Read, Receiving,
-    SharedLifecycle, WireSubscriber,
+    Closer, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, NO_RESPONDER, OTHER_SOCKET, Read,
+    Receiving, SharedLifecycle, WireSubscriber,
 };
 use crate::endpoint::{Endpoint, EndpointRole, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frame, Frames, Pattern};
@@ -1047,8 +1047,8 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
     /// answers, or when its address is that of another responder socket. An answer to a full
     /// queue waits up to five seconds for room. A requester whose queue had none for that long is
     /// marked, and until it has room again further answers to it fail at once. An answer to a
-    /// requester that does not read comes back with the error; one whose requester has gone does
-    /// not.
+    /// requester that does not read comes back with the error, and so does one whose ROUTER has
+    /// closed or closes while it waits; one whose requester has gone does not.
     ///
     /// # Cancel safety
     ///
@@ -1092,7 +1092,7 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
         let Some(router) = shared.router_tx.get() else {
             let refused = ZmqError::Send {
                 name: msg.name().to_owned(),
-                reason: "no responder subscription is attached".to_owned(),
+                reason: NO_RESPONDER.to_owned(),
             };
             return Err(PublishMessageError::with_message(refused, msg));
         };
