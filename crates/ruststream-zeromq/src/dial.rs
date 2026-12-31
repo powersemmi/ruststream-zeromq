@@ -115,7 +115,9 @@ impl Kept {
             let Ok(peers) = self.socket.connections().await else {
                 return false;
             };
-            if peers.iter().any(|peer| !peer.ended) {
+            // One that has ended stays listed while requests it brought wait for room in the receive
+            // queue. Giving it up then would lose them, so it counts until the client lets it go.
+            if !peers.is_empty() {
                 up = true;
             } else if up || dialed.elapsed() >= over {
                 return true;
