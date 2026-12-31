@@ -26,6 +26,9 @@ One already dropped keeps it, so when peers that dialed it are connected and onl
 The same holds for either when the code that calls `shutdown` still has the subscription open and does not read it.
 
 The shutdown returns once the sockets of its dropped subscriptions and publishers have let their addresses go, so the next broker binds them at once.
+It waits a second at most for an address that its closed socket has not let go.
+After that a warning in the log says that the address is still in use, and the shutdown goes on.
+A stop of a broker then takes up to six seconds instead of five.
 A queue or a fan-out subscription still open at that moment keeps its address until it is dropped.
 A publisher that listened on the endpoint lets the address go with the shutdown.
 Every [responder](../request-reply/responders.md)'s socket is closed by the shutdown itself, which first delivers the answers it took.
