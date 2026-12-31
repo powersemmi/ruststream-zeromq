@@ -507,7 +507,7 @@ impl<Role: EndpointRole, Env: Envelope> ConnectedBroker for ConnectedZmqQueue<Ro
     /// still open keeps its address until it is dropped. The wait is bounded.
     async fn shutdown(self) -> Result<(), Self::Error> {
         self.lifecycle.close();
-        self.lifecycle.sockets_closed().await;
+        self.lifecycle.stopped().await;
         Ok(())
     }
 }
@@ -694,7 +694,29 @@ pub struct ZmqQueuePublisher<Env = Frames> {
     envelope: Env,
 }
 
-/// Attaches a PUSH socket per the endpoint's side, or its in-process counterpart.
+/// Attaches a socket and installs it in `slot`, under the lifecycle's attach lock.
+async fn install(
+    lifecycle: SharedLifecycle,
+    slot: PublisherSlot,
+    deadline: Instant,
+) -> Result<(), ZmqError> {
+    // Attaches run one at a time under this lock, so the slot found empty stays empty until the
+    // socket is installed, without holding the slot across the attach.
+    let _attaching = lifecycle.attaching().await;
+    if slot.initialized() {
+        return Ok(());
+    }
+    let attached = attach(&lifecycle, deadline).await?;
+    let listens = lifecycle.listens_here(attached.local.get().is_some());
+    let _ = slot.set(attached);
+    if listens {
+        lifecycle.listens_alongside(OwnListener(Arc::downgrade(&slot)));
+    }
+    Ok(())
+}
+
+/// Attaches a PUSH socket per the endpoint's side, or its in-process counterpart. Runs on the
+/// broker's runtime.
 async fn attach(lifecycle: &SharedLifecycle, deadline: Instant) -> Result<Attached, ZmqError> {
     #[cfg(feature = "testing")]
     if let Some(bus) = lifecycle.in_process_bus() {
@@ -708,21 +730,16 @@ async fn attach(lifecycle: &SharedLifecycle, deadline: Instant) -> Result<Attach
             false,
         ));
     }
-    let attaching = Arc::clone(lifecycle);
-    let (outlet, local, listens) = lifecycle
-        .on_runtime(async move {
-            if let Some(outlet) = attaching.listening_outlet() {
-                return Ok((outlet, None, true));
-            }
-            let socket = attaching.socket(SocketType::Push, DEFAULT_READ_AHEAD);
-            let attachment = attaching.attach_sender(&socket, deadline).await?;
-            let local = attachment
-                .local
-                .map(|listener| listener.subscription.clone());
-            let listens = attachment.listening.is_some();
-            Ok((Outlet::new(socket, attachment.listening), local, listens))
-        })
-        .await?;
+    if let Some(outlet) = lifecycle.listening_outlet() {
+        return Ok(Attached::new(Sender::Socket(outlet), None, true, false));
+    }
+    let socket = lifecycle.socket(SocketType::Push, DEFAULT_READ_AHEAD);
+    let attachment = lifecycle.attach_sender(&socket, deadline).await?;
+    let local = attachment
+        .local
+        .map(|listener| listener.subscription.clone());
+    let listens = attachment.listening.is_some();
+    let outlet = Outlet::new(socket, attachment.listening);
     Ok(Attached::new(Sender::Socket(outlet), local, listens, false))
 }
 
@@ -772,19 +789,14 @@ impl<Env: Envelope> ZmqQueuePublisher<Env> {
     /// window, and none waits it in full once more.
     async fn attach(&self, lifecycle: &SharedLifecycle) -> Result<(), ZmqError> {
         let deadline = Instant::now() + PEER_WINDOW;
-        // Attaches run one at a time under this lock, so the slot found empty stays empty until
-        // the socket is installed, without holding the slot across the attach.
-        let _attaching = lifecycle.attaching().await;
-        if self.push.initialized() {
-            return Ok(());
+        let attaching = install(Arc::clone(lifecycle), Arc::clone(&self.push), deadline);
+        #[cfg(feature = "testing")]
+        if lifecycle.in_process_bus().is_some() {
+            return attaching.await;
         }
-        let attached = attach(lifecycle, deadline).await?;
-        let listens = lifecycle.listens_here(attached.local.get().is_some());
-        let _ = self.push.set(attached);
-        if listens {
-            lifecycle.listens_alongside(OwnListener(Arc::downgrade(&self.push)));
-        }
-        Ok(())
+        // One task to the end, so a publish given up on the way neither frees the lock early nor
+        // leaves a listener no subscription knows of.
+        lifecycle.on_runtime(attaching).await
     }
 }
 

@@ -1,5 +1,5 @@
-//! Shutdown: the broker closes at once, and a publisher taken while the service ran reports
-//! `ZmqError::NotConnected` afterwards instead of sending.
+//! Shutdown: a publisher taken while the service ran reports `ZmqError::NotConnected` once the
+//! broker has closed, instead of sending.
 //!
 //! ```text
 //! cargo test --example zmq_broker_shutdown --features testing

@@ -474,7 +474,7 @@ impl<Role: EndpointRole, Env: Envelope> ConnectedBroker for ConnectedZmqFanout<R
     /// still open keeps its address until it is dropped. The wait is bounded.
     async fn shutdown(self) -> Result<(), Self::Error> {
         self.lifecycle.close();
-        self.lifecycle.sockets_closed().await;
+        self.lifecycle.stopped().await;
         Ok(())
     }
 }
@@ -556,19 +556,14 @@ impl<Env: Envelope> ZmqFanoutPublisher<Env> {
     /// window, and none waits it in full once more.
     async fn attach(&self, lifecycle: &SharedLifecycle) -> Result<(), ZmqError> {
         let deadline = Instant::now() + PEER_WINDOW;
-        // Attaches run one at a time under this lock, so the slot found empty stays empty until
-        // the socket is installed, without holding the slot across the attach.
-        let _attaching = lifecycle.attaching().await;
-        if self.socket.initialized() {
-            return Ok(());
+        let attaching = install(Arc::clone(lifecycle), Arc::clone(&self.socket), deadline);
+        #[cfg(feature = "testing")]
+        if lifecycle.in_process_bus().is_some() {
+            return attaching.await;
         }
-        let attached = attach(lifecycle, deadline).await?;
-        let listens = lifecycle.listens_here(attached.local.get().is_some());
-        let _ = self.socket.set(attached);
-        if listens {
-            lifecycle.listens_alongside(OwnListener(Arc::downgrade(&self.socket)));
-        }
-        Ok(())
+        // One task to the end, so a publish given up on the way neither frees the lock early nor
+        // leaves a listener no subscription knows of.
+        lifecycle.on_runtime(attaching).await
     }
 }
 
@@ -679,8 +674,29 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
     }
 }
 
+/// Attaches a socket and installs it in `slot`, under the lifecycle's attach lock.
+async fn install(
+    lifecycle: SharedLifecycle,
+    slot: PublisherSlot,
+    deadline: Instant,
+) -> Result<(), ZmqError> {
+    // Attaches run one at a time under this lock, so the slot found empty stays empty until the
+    // socket is installed, without holding the slot across the attach.
+    let _attaching = lifecycle.attaching().await;
+    if slot.initialized() {
+        return Ok(());
+    }
+    let attached = attach(&lifecycle, deadline).await?;
+    let listens = lifecycle.listens_here(attached.local.get().is_some());
+    let _ = slot.set(attached);
+    if listens {
+        lifecycle.listens_alongside(OwnListener(Arc::downgrade(&slot)));
+    }
+    Ok(())
+}
+
 /// Attaches a PUB socket per the endpoint's side, or its in-process counterpart, and reports
-/// whether it dialed a subscription of this service.
+/// whether it dialed a subscription of this service. Runs on the broker's runtime.
 ///
 /// On the listener a subscription of this service bound, the attach waits for the
 /// subscription's filter: a PUB socket drops a message until the filter of the peer it dialed has
@@ -699,38 +715,28 @@ async fn attach(lifecycle: &SharedLifecycle, deadline: Instant) -> Result<Attach
             true,
         ));
     }
-    let attaching = Arc::clone(lifecycle);
-    let outlet = lifecycle
-        .on_runtime(async move {
-            if let Some(outlet) = attaching.listening_outlet() {
-                return Ok((outlet, None, true));
-            }
-            let socket = attaching.socket(SocketType::Pub, DEFAULT_READ_AHEAD);
-            let target = attaching.send_target();
-            let address = target.address().to_owned();
-            let attachment = attaching.attach_to(&socket, target, deadline).await?;
-            if attachment.local.is_some() {
-                socket
-                    .wait_subscribed(1, PEER_WINDOW)
-                    .await
-                    .map_err(|err| ZmqError::Endpoint {
-                        endpoint: address,
-                        source: box_err(err),
-                    })?;
-            }
-            let local = attachment
-                .local
-                .map(|listener| listener.subscription.clone());
-            let listens = attachment.listening.is_some();
-            Ok((Outlet::new(socket, attachment.listening), local, listens))
-        })
-        .await?;
-    Ok(Attached::new(
-        Sender::Socket(outlet.0),
-        outlet.1,
-        outlet.2,
-        true,
-    ))
+    if let Some(outlet) = lifecycle.listening_outlet() {
+        return Ok(Attached::new(Sender::Socket(outlet), None, true, true));
+    }
+    let socket = lifecycle.socket(SocketType::Pub, DEFAULT_READ_AHEAD);
+    let target = lifecycle.send_target();
+    let address = target.address().to_owned();
+    let attachment = lifecycle.attach_to(&socket, target, deadline).await?;
+    if attachment.local.is_some() {
+        socket
+            .wait_subscribed(1, PEER_WINDOW)
+            .await
+            .map_err(|err| ZmqError::Endpoint {
+                endpoint: address,
+                source: box_err(err),
+            })?;
+    }
+    let local = attachment
+        .local
+        .map(|listener| listener.subscription.clone());
+    let listens = attachment.listening.is_some();
+    let outlet = Outlet::new(socket, attachment.listening);
+    Ok(Attached::new(Sender::Socket(outlet), local, listens, true))
 }
 
 /// The publish policy for [`ZmqFanoutPublisher`].
