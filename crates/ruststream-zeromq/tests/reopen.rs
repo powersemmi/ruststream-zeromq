@@ -1346,10 +1346,10 @@ async fn dropped_with_a_slow_peer() -> (ConnectedZmqQueue, Socket, usize) {
     (connected, peer, taken)
 }
 
-/// A stop does not wait for ever for a dropped publisher whose peer does not read, and takes
-/// nothing from that peer: what the publisher's socket accepted still arrives after it.
+/// A stop does not wait for ever for a dropped publisher whose peer does not read. What that peer
+/// has not taken by the stop's limit is lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dropped_publisher_with_a_slow_peer_holds_a_stop_for_a_bound_and_loses_nothing() {
+async fn a_dropped_publisher_with_a_slow_peer_holds_a_stop_for_a_bound_and_no_longer() {
     let (connected, peer, taken) = dropped_with_a_slow_peer().await;
 
     let started = Instant::now();
@@ -1358,7 +1358,8 @@ async fn a_dropped_publisher_with_a_slow_peer_holds_a_stop_for_a_bound_and_loses
     assert!(held < BOUND, "{held:?}");
 
     let (mut count, reading) = drain(peer);
-    assert_eq!(arrived(&mut count, taken).await, taken);
+    let got = arrived(&mut count, taken).await;
+    assert!(got < taken, "all {taken} arrived after the stop's limit");
     reading.abort();
 }
 

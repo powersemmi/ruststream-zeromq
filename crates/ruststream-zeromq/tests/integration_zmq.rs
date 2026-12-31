@@ -528,7 +528,10 @@ async fn competing_consumers_split_one_stream_and_never_duplicate_it() {
     );
 
     producer.shutdown().await.expect("the producer shuts down");
-    std::fs::remove_file(&path).expect("the endpoint file is this test's to remove");
+    assert!(
+        !path.exists(),
+        "the stop releases the address the publisher listened on"
+    );
 }
 
 /// The fan-out filters on the publisher side, so a name that does not match is never put on the

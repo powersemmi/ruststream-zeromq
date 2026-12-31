@@ -89,8 +89,10 @@ use tokio::time::Instant;
 
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
+#[cfg(not(feature = "testing"))]
+use crate::common::Outlet;
 use crate::common::{
-    Attached, BATCH_MAX_WAIT, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Outlet, OwnListener,
+    Attached, BATCH_MAX_WAIT, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, OwnListener,
     PEER_WINDOW, PublisherSlot, Receiving, Sender, SharedLifecycle, Unsent, WireSubscriber,
     dials_the_sender, returns_to_subscription, send,
 };
@@ -740,7 +742,7 @@ async fn attach(lifecycle: &SharedLifecycle, deadline: Instant) -> Result<Attach
         .local
         .map(|listener| listener.subscription.clone());
     let listens = attachment.listening.is_some();
-    let outlet = Outlet::new(socket, attachment.listening, lifecycle.closer());
+    let outlet = lifecycle.outlet(socket, attachment.listening, local.is_some());
     Ok(Attached::new(Sender::Socket(outlet), local, listens, false))
 }
 
@@ -752,13 +754,23 @@ async fn attach(lifecycle: &SharedLifecycle, deadline: Instant) -> Result<Attach
     allow(clippy::unused_async, unused_variables)
 )]
 async fn send_through<Env: Envelope>(
+    lifecycle: &Lifecycle,
     attached: &Attached,
     envelope: &Env,
     name: &str,
     frames: Message,
 ) -> Result<(), Unsent> {
     match &attached.socket {
-        Sender::Socket(outlet) => send(&outlet.socket, attached.waits(), name, frames).await,
+        Sender::Socket(outlet) => {
+            send(
+                &outlet.socket,
+                attached.waits(),
+                lifecycle.stops(),
+                name,
+                frames,
+            )
+            .await
+        }
         // The subscription that bound the endpoint takes whatever is pushed into it.
         #[cfg(feature = "testing")]
         Sender::InProcess(bus) => {
@@ -888,7 +900,7 @@ impl<Env: Envelope> Publisher for ZmqQueuePublisher<Env> {
         } else {
             None
         };
-        let sent = send_through(attached, &self.envelope, name, frames).await;
+        let sent = send_through(lifecycle, attached, &self.envelope, name, frames).await;
         if let Some(subscription) = unheard
             && sent.is_ok()
         {
