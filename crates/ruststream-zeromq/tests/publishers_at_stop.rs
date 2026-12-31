@@ -604,3 +604,50 @@ fn a_publisher_dropped_in_a_running_service_delivers_to_a_peer_that_comes_late()
     assert_eq!(reader.arrived(SMALL + 1).len() as u64, SMALL + 1);
     runtime.block_on(async { connected.shutdown().await.expect("shuts down") });
 }
+
+/// Publishes through `publisher` while `connected` stops between the publish's first look at the
+/// broker and the end of its attach, and checks the message comes back. The runtime has one
+/// thread, so the attach has not run when the stop is called.
+async fn assert_returned_by_an_attach_the_stop_overtook<B, P>(
+    connected: B,
+    publisher: P,
+    name: &str,
+    case: &str,
+) where
+    B: ConnectedBroker<Error = ZmqError>,
+    P: Publisher<Payload = ruststream::Take, Error = ZmqError>,
+{
+    let publishing = publisher.publish(OutgoingMessage::produced(name, body(7, 16)), None);
+    let mut publishing = std::pin::pin!(publishing);
+    assert!(
+        futures::poll!(&mut publishing).is_pending(),
+        "{case}: attached at once"
+    );
+    let (stop, outcome) = tokio::join!(connected.shutdown(), publishing);
+    stop.map_err(|_| ()).expect("the stop succeeds");
+    let failed = outcome.expect_err("the broker stopped before the socket was there");
+    assert!(matches!(failed.error(), ZmqError::NotConnected), "{case}");
+    let returned = failed.into_message().expect("the message comes back");
+    assert_eq!(number(returned.payload()), 7, "{case}");
+}
+
+#[tokio::test]
+async fn a_publish_whose_attach_the_stop_overtakes_gets_its_message_back() {
+    let connected = ZmqQueue::new(ZmqEndpoint::bind("tcp://127.0.0.1:0"))
+        .connect()
+        .await
+        .expect("connects");
+    let subscriber = connected.subscribe("jobs").await.expect("subscribes");
+    let publisher = connected.publisher();
+    assert_returned_by_an_attach_the_stop_overtook(connected, publisher, "jobs", "queue").await;
+    drop(subscriber);
+
+    let connected = ZmqFanout::new(ZmqEndpoint::bind("tcp://127.0.0.1:0"))
+        .connect()
+        .await
+        .expect("connects");
+    let subscriber = connected.subscribe("events").await.expect("subscribes");
+    let publisher = connected.publisher();
+    assert_returned_by_an_attach_the_stop_overtook(connected, publisher, "events", "fan-out").await;
+    drop(subscriber);
+}
