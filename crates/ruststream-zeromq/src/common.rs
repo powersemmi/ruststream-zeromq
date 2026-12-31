@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
+use crate::address::{FREE_WAIT, wait_free};
 use crate::dial::{self, Dialing};
 use crate::endpoint::{Endpoint, Side};
 use crate::error::{ZmqError, box_err};
@@ -49,9 +50,12 @@ pub(crate) const DEFAULT_READ_AHEAD: NonZeroUsize = nonzero!(1000_usize);
 /// and a peer that does not read holds a reopening or a stop no longer than this.
 pub(crate) const CLOSE_LINGER: Duration = PEER_WINDOW;
 
-/// The longest a closing socket is waited for: the linger, and then the client stops the tasks of
-/// its peers.
-const CLOSE_WAIT: Duration = CLOSE_LINGER.saturating_add(Duration::from_secs(1));
+/// The longest a closing socket is waited for: the linger, then the client stops the tasks of
+/// its peers, and then the address the socket listened on comes free. Longer than what each of
+/// them is given, so their own limits end first and say what they gave up.
+const CLOSE_WAIT: Duration = CLOSE_LINGER
+    .saturating_add(Duration::from_secs(1))
+    .saturating_add(FREE_WAIT);
 
 /// Closes the sockets of subscriptions and responders on the broker's runtime, tracked until each
 /// has let its address go. A publisher's socket is closed by [`close_publisher`].
@@ -72,6 +76,8 @@ impl Closer {
         // A PULL and a SUB hold nothing for their peers: a peer that never closes its side uses up
         // their time too, and nothing is lost by it.
         let delivers = socket.socket_type() == SocketType::Router;
+        // Set only by a bind, and asked before the close, which leaves nothing to ask.
+        let listened = socket.last_bound_endpoint();
         self.tracked.spawn_on(
             async move {
                 let started = Instant::now();
@@ -87,6 +93,9 @@ impl Closer {
                         "a socket was closed at its time limit: what its peers had not taken by \
                          then is lost"
                     );
+                }
+                if let Some(address) = listened {
+                    wait_free(&address).await;
                 }
             },
             &self.runtime,
@@ -479,6 +488,7 @@ impl Lifecycle {
         local: Option<Arc<Listener>>,
     ) -> Outlet {
         let (released, release) = oneshot::channel();
+        let address = Arc::new(StdMutex::new(listening));
         let own = Arc::new(OnceLock::new());
         if let Some(listener) = local {
             let _ = own.set(OwnDial {
@@ -493,6 +503,7 @@ impl Lifecycle {
                 self.closing(),
                 Arc::clone(&own),
                 Arc::downgrade(self),
+                Arc::clone(&address),
                 Arc::from(self.endpoint.address()),
             ),
             &self.runtime,
@@ -500,7 +511,7 @@ impl Lifecycle {
         Outlet {
             socket,
             publishing: Some(Arc::new(Publishing {
-                address: StdMutex::new(listening),
+                address,
                 own,
                 addresses: self.closing_sockets.clone(),
                 released,
@@ -815,11 +826,14 @@ pub(crate) struct Outlet {
     gone: CancellationToken,
 }
 
+/// The address a publisher's socket listens on, if it listens.
+type ListensOn = Arc<StdMutex<Option<WireEndpoint>>>;
+
 /// What [`close_publisher`] is told about its socket.
 #[derive(Debug)]
 struct Publishing {
     /// The address the socket listens on, until a subscription takes it over.
-    address: StdMutex<Option<WireEndpoint>>,
+    address: ListensOn,
     own: Arc<OnceLock<OwnDial>>,
     /// The tracker of the sockets whose addresses whoever listens next waits for.
     addresses: TaskTracker,
@@ -847,6 +861,7 @@ async fn close_publisher(
     closing: watch::Receiver<bool>,
     own: Arc<OnceLock<OwnDial>>,
     lifecycle: Weak<Lifecycle>,
+    listens_on: ListensOn,
     endpoint: Arc<str>,
 ) {
     // A token sent after the stop stays in the channel, which lives as long as this task.
@@ -874,6 +889,15 @@ async fn close_publisher(
     let close = deliver_and_close(socket, closing.clone(), endpoint);
     if !only_own {
         close.await;
+        // Empty for a socket that dials, and for one whose listener a subscription took over:
+        // a socket that dials a subscription of its own service listens nowhere.
+        let listened = listens_on
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(address) = listened {
+            wait_free(&address).await;
+        }
         return;
     }
     let mut close = Box::pin(close);
@@ -939,7 +963,7 @@ impl Drop for Outlet {
         if let Some(publishing) = self.publishing.take().and_then(Arc::into_inner) {
             let listens = publishing
                 .address
-                .into_inner()
+                .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some();
             let address = listens.then(|| publishing.addresses.token());
@@ -984,9 +1008,12 @@ impl Outlet {
                 .take()
         });
         let listening = listening?;
-        if let Err(err) = self.socket.unbind(listening).await {
+        if let Err(err) = self.socket.unbind(&listening).await {
             tracing::warn!(error = %err, "a publisher's listener did not close cleanly");
         }
+        // The subscription binds it next. The wait is not ended by a stop: the stop waits for
+        // this attach, and nothing else would wait for the address.
+        wait_free(&listening).await;
         // Every peer the socket accepted is listed now, as the unbind closes those still in their
         // handshake, and ids only grow, so the dial that follows gets a higher one.
         let accepted_up_to = self
