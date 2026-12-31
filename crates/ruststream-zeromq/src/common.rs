@@ -848,8 +848,10 @@ struct Publishing {
 /// In a running service, and once its broker was dropped without a shutdown, the socket delivers
 /// what it accepted for as long as that takes. A stop gives it [`CLOSE_LINGER`] more, counted from
 /// the stop, and what its peers have not taken by then is lost. A socket with no peer but a
-/// subscription of this service has the same time, and the stop does not wait for it: nobody reads
-/// that subscription once the service stops.
+/// subscription of this service has the same time while a subscription is open at that address,
+/// and the stop does not wait for it: nobody reads that subscription once the service stops. With
+/// none open there, the stop closes such a socket at once: what it has queued could only reach
+/// whoever listens on the address next.
 ///
 /// While peers that dialed the socket are connected, a stop waits for them. It cannot tell what is
 /// queued for them from what is queued for the subscription, so it may wait out the limit for the
@@ -873,8 +875,8 @@ async fn close_publisher(
     if let Some(own) = own.get() {
         // Asked before the close begins, which leaves nothing to ask.
         only_own = !has_accepted_peer(&socket, own.accepted_up_to).await;
-        if *closing.borrow()
-            && own.accepted_up_to.is_some()
+        if !only_own
+            && *closing.borrow()
             && !lifecycle
                 .upgrade()
                 .is_some_and(|lifecycle| lifecycle.subscribed_at(&own.listener.address))
@@ -883,12 +885,10 @@ async fn close_publisher(
             if let Err(err) = socket.disconnect(own.listener.address.as_str()).await {
                 tracing::warn!(%endpoint, error = %err, "a publisher could not leave its subscription");
             }
-            only_own = false;
         }
     }
-    let close = deliver_and_close(socket, closing.clone(), endpoint);
     if !only_own {
-        close.await;
+        deliver_and_close(socket, closing, endpoint).await;
         // Empty for a socket that dials, and for one whose listener a subscription took over:
         // a socket that dials a subscription of its own service listens nowhere.
         let listened = listens_on
@@ -900,11 +900,32 @@ async fn close_publisher(
         }
         return;
     }
-    let mut close = Box::pin(close);
+    let abort = socket.clone();
+    let mut close = Box::pin(deliver_and_close(
+        socket,
+        closing.clone(),
+        Arc::clone(&endpoint),
+    ));
     tokio::select! {
-        () = &mut close => {}
+        // The close is under way before the stop is looked at, so it can be ended.
+        biased;
+        () = &mut close => return,
+        () = stop(closing) => {}
+    }
+    // No lifecycle, no answer: that takes a shutdown given up half way and every handle dropped,
+    // and what is queued is then left to its limit rather than thrown away.
+    if own.get().is_some_and(|own| {
+        lifecycle
+            .upgrade()
+            .is_some_and(|lifecycle| !lifecycle.subscribed_at(&own.listener.address))
+    }) {
+        if let Err(err) = abort.close_with_linger(Some(Duration::ZERO)).await {
+            tracing::warn!(%endpoint, error = %err, "a socket did not close cleanly");
+        }
+        close.await;
+    } else {
         // Goes on to its limit in a task of its own, which no stop waits for.
-        () = stop(closing) => drop(tokio::spawn(close)),
+        drop(tokio::spawn(close));
     }
 }
 
