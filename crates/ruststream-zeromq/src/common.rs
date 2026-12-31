@@ -828,10 +828,13 @@ struct Publishing {
 ///
 /// In a running service the socket delivers what it accepted for as long as that takes. A stop
 /// gives it [`CLOSE_LINGER`] more, counted from the stop, and what its peers have not taken by
-/// then is lost. A subscription of this service is not waited for: nobody reads it once the
-/// service stops. The one exception is a socket dropped while peers that dialed it are connected:
-/// its stop cannot tell what is queued for them from what is queued for the closed subscription,
-/// so it may wait out the limit for the latter.
+/// then is lost. A socket with no peer but a subscription of this service has the same time, and
+/// the stop does not wait for it: nobody reads that subscription once the service stops.
+///
+/// While peers that dialed the socket are connected, a stop waits for them. It cannot tell what is
+/// queued for them from what is queued for the subscription, so it may wait out the limit for the
+/// latter, unless the publisher is still held and the subscription has closed: then the socket
+/// leaves the subscription first.
 async fn close_publisher(
     socket: Socket,
     mut release: oneshot::Receiver<Option<TaskTrackerToken>>,
@@ -844,51 +847,56 @@ async fn close_publisher(
         address = &mut release => address.ok().flatten(),
         () = dial::shutdown(closing.clone()) => None,
     };
-    let own = own.get();
-    // Asked before the close begins, which leaves nothing to ask.
-    let only_own = match own {
-        Some(own) => !has_accepted_peer(&socket, own.accepted_up_to).await,
-        None => false,
-    };
-    if *closing.borrow()
-        && let Some(own) = own
-    {
-        // With no peer but its own subscription, or with that one still reading, the socket is
-        // left to deliver unwaited for.
-        if !(own.accepted_up_to.is_some() && own.listener.closed.load(Ordering::Acquire)) {
-            return;
-        }
-        // Drops what is queued for the closed subscription, and leaves the accepted peers.
-        if let Err(err) = socket.disconnect(own.listener.address.as_str()).await {
-            tracing::warn!(%endpoint, error = %err, "a publisher could not leave its subscription");
+    let mut only_own = false;
+    if let Some(own) = own.get() {
+        // Asked before the close begins, which leaves nothing to ask.
+        only_own = !has_accepted_peer(&socket, own.accepted_up_to).await;
+        if *closing.borrow()
+            && own.accepted_up_to.is_some()
+            && own.listener.closed.load(Ordering::Acquire)
+        {
+            // Drops what is queued for the closed subscription, and leaves the accepted peers.
+            if let Err(err) = socket.disconnect(own.listener.address.as_str()).await {
+                tracing::warn!(%endpoint, error = %err, "a publisher could not leave its subscription");
+            }
+            only_own = false;
         }
     }
+    let close = deliver_and_close(socket, closing.clone(), endpoint);
+    if !only_own {
+        close.await;
+        return;
+    }
+    let mut close = Box::pin(close);
+    tokio::select! {
+        () = &mut close => {}
+        // Goes on to its limit in a task of its own, which no stop waits for.
+        () = dial::shutdown(closing) => drop(tokio::spawn(close)),
+    }
+}
+
+/// Closes a publisher's socket once it has delivered what it accepted, [`CLOSE_LINGER`] after the
+/// broker's stop at the latest.
+async fn deliver_and_close(socket: Socket, closing: watch::Receiver<bool>, endpoint: Arc<str>) {
     let abort = socket.clone();
     let mut close = pin!(socket.close_with_linger(None));
     let ended = tokio::select! {
         ended = &mut close => Some(ended),
-        () = dial::shutdown(closing) => None,
+        () = dial::shutdown(closing) => timeout(CLOSE_LINGER, &mut close).await.ok(),
     };
-    let ended = match ended {
-        Some(ended) => ended,
-        // The stop found the socket draining to its own subscription alone.
-        None if only_own => return,
-        None => {
-            if let Ok(ended) = timeout(CLOSE_LINGER, &mut close).await {
-                ended
-            } else {
-                tracing::warn!(
-                    %endpoint,
-                    "a publisher's socket was closed at the stop's time limit: what its peers had \
-                     not taken by then is lost"
-                );
-                // Zero linger ends the close that is under way, on any clone.
-                if let Err(err) = abort.close_with_linger(Some(Duration::ZERO)).await {
-                    tracing::warn!(%endpoint, error = %err, "a socket did not close cleanly");
-                }
-                close.await
-            }
+    let ended = if let Some(ended) = ended {
+        ended
+    } else {
+        tracing::warn!(
+            %endpoint,
+            "a publisher's socket was closed at the stop's time limit: what its peers had not \
+             taken by then is lost"
+        );
+        // Zero linger ends the close that is under way, on any clone.
+        if let Err(err) = abort.close_with_linger(Some(Duration::ZERO)).await {
+            tracing::warn!(%endpoint, error = %err, "a socket did not close cleanly");
         }
+        close.await
     };
     if let Err(err) = ended {
         tracing::warn!(%endpoint, error = %err, "a socket did not close cleanly");
@@ -1052,7 +1060,7 @@ impl Attached {
                 subscription = %subscription,
                 "the subscription has closed and nothing else listens at its address: the \
                  message sent to it is lost unless a subscription opens there before this \
-                 process exits"
+                 broker stops"
             );
         }
     }
