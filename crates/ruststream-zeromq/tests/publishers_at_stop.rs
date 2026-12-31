@@ -906,3 +906,69 @@ async fn a_stop_that_reaches_its_limit_leaves_the_address_free() {
         assert_eq!(bound, Ok(()), "fan-out: {fan_out}");
     }
 }
+
+/// The readers a publisher accepted are waited for while the subscription that took the endpoint
+/// over is still open, whether the publisher is held or dropped.
+#[test]
+fn a_stop_delivers_to_accepted_readers_beside_an_own_subscription_that_is_open() {
+    for keep in [true, false] {
+        let at = address();
+        let runtime = service_runtime();
+        let reader = Reader::start(ZmqFanout::new(ZmqEndpoint::connect(at.clone())), "events");
+        let held = runtime.block_on(async {
+            let connected = ZmqFanout::new(ZmqEndpoint::bind(at))
+                .connect()
+                .await
+                .expect("connects");
+            let publisher = connected.publisher();
+            warm_up(&publisher, "events", &reader).await;
+            let own = connected.subscribe("events").await.expect("subscribes");
+            for n in 0..SMALL {
+                publish(&publisher, "events", n, 100).await;
+            }
+            publish(&publisher, "events", SMALL, LARGE).await;
+            let held = keep.then_some(publisher);
+            stop_time(connected).await;
+            (held, own)
+        });
+        drop(runtime);
+        drop(held);
+        let got = reader.arrived(SMALL + 1).len() as u64;
+        assert_eq!(got, SMALL + 1, "publisher held: {keep}");
+    }
+}
+
+/// What a publisher had queued for the closed subscription of its own service goes with the stop:
+/// a broker that listens on the address after it gets nothing of the stopped one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_broker_sends_nothing_to_the_next_one_on_its_address() {
+    for keep in [true, false] {
+        let at = address();
+        let connected = ZmqQueue::new(ZmqEndpoint::bind(at.clone()))
+            .connect()
+            .await
+            .expect("connects");
+        let own = connected.subscribe("jobs").await.expect("subscribes");
+        let publisher = connected.publisher();
+        reach_own(&publisher, own, "jobs").await;
+        // The socket notices that the connection has gone.
+        sleep(Duration::from_millis(200)).await;
+        publish(&publisher, "jobs", 7, 16).await;
+        let held = keep.then_some(publisher);
+        sleep(Duration::from_millis(100)).await;
+        let took = stop_time(connected).await;
+        assert!(took < AT_ONCE, "publisher held: {keep}: {took:?}");
+        // The time a stop gives a delivery has passed.
+        sleep(Duration::from_secs(6)).await;
+
+        let next = ZmqQueue::new(ZmqEndpoint::bind(at))
+            .connect()
+            .await
+            .expect("the next broker connects");
+        let mut next = next.subscribe("jobs").await.expect("subscribes");
+        let mut stream = std::pin::pin!(next.stream());
+        let late = timeout(QUIET, stream.next()).await;
+        assert!(late.is_err(), "publisher held: {keep}: a message arrived");
+        drop(held);
+    }
+}
