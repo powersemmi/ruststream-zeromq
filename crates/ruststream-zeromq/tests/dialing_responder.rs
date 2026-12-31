@@ -187,6 +187,21 @@ async fn late(mut dialer: TcpStream, peer: String) {
     let _ = copy_bidirectional(&mut dialer, &mut peer).await;
 }
 
+/// Returns once `requester` holds no connection.
+async fn cut_noticed(requester: &Socket) {
+    timeout(HUNG, async {
+        loop {
+            let seen = requester.connections_generation();
+            if requester.connections().await.expect("lists").is_empty() {
+                return;
+            }
+            requester.connections_changed(seen).await.expect("open");
+        }
+    })
+    .await
+    .expect("the requester notices the cut");
+}
+
 /// The first dial and the redial that follows a lost connection are both left to finish a slow
 /// handshake: each is the only one made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -211,6 +226,10 @@ async fn a_slow_handshake_is_finished_by_the_dial_that_began_it() {
         assert_eq!(got(&peer).await, b"slow");
         // The connection breaks, and the requester stays.
         passing.abort();
+        // Its next request must not go into the connection just cut, so the cut is noticed
+        // first. No other connection can take the place before this looks: the way to the
+        // requester is through `late`, which the next round starts.
+        cut_noticed(&peer).await;
     }
 }
 
