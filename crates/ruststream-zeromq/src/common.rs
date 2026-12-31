@@ -5,7 +5,8 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::panic;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use tokio::sync::{OnceCell, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::dial::{self, Dialing};
 use crate::endpoint::{Endpoint, Side};
@@ -51,7 +53,8 @@ pub(crate) const CLOSE_LINGER: Duration = PEER_WINDOW;
 /// its peers.
 const CLOSE_WAIT: Duration = CLOSE_LINGER.saturating_add(Duration::from_secs(1));
 
-/// Closes sockets on the broker's runtime, tracked until each has let its address go.
+/// Closes the sockets of subscriptions and responders on the broker's runtime, tracked until each
+/// has let its address go. A publisher's socket is closed by [`close_publisher`].
 ///
 /// One task per closed socket. It outlives whoever asked for the close, and may be asked from a
 /// thread without a runtime, as a subscription may be dropped anywhere.
@@ -84,21 +87,6 @@ impl Closer {
                         "a socket was closed at its time limit: what its peers had not taken by \
                          then is lost"
                     );
-                }
-            },
-            &self.runtime,
-        );
-    }
-
-    /// Closes a publisher's socket that listens on the endpoint. It delivers what it accepted for
-    /// as long as that takes, as every publisher's socket does: whoever wants the address stops
-    /// waiting first.
-    fn close_listening(&self, socket: Socket) {
-        let endpoint = Arc::clone(&self.endpoint);
-        self.tracked.spawn_on(
-            async move {
-                if let Err(err) = socket.close_with_linger(None).await {
-                    tracing::warn!(%endpoint, error = %err, "a socket did not close cleanly");
                 }
             },
             &self.runtime,
@@ -211,6 +199,9 @@ pub(crate) struct Lifecycle {
     /// The sockets being closed. Closed from the start, so that waiting on it ends once it is
     /// empty.
     closing_sockets: TaskTracker,
+    /// One task per publisher's socket, from its attach until the socket has closed, which a
+    /// shutdown waits for. Closed from the start, as [`closing_sockets`](Self::closing_sockets).
+    publishers: TaskTracker,
     /// The attaches running, which go on when their caller gives up, so that a shutdown waits for
     /// one that is binding. Closed from the start, as [`closing_sockets`](Self::closing_sockets).
     attaches: TaskTracker,
@@ -259,6 +250,8 @@ impl Lifecycle {
     pub(crate) fn new(endpoint: Endpoint) -> Self {
         let closing_sockets = TaskTracker::new();
         closing_sockets.close();
+        let publishers = TaskTracker::new();
+        publishers.close();
         let attaches = TaskTracker::new();
         attaches.close();
         Self {
@@ -272,6 +265,7 @@ impl Lifecycle {
             state: AtomicU8::new(0),
             closing: watch::Sender::new(false),
             closing_sockets,
+            publishers,
             attaches,
             // Built inside `connect`, which the runtime the broker connects on polls.
             context: Context::current(),
@@ -401,7 +395,8 @@ impl Lifecycle {
     }
 
     /// What a shutdown waits for once it has marked the broker closed: the attaches still running,
-    /// which find it closed or bind and let go again, and then the sockets being closed.
+    /// which find it closed or bind and let go again, and then the sockets being closed, those of
+    /// the publishers among them.
     pub(crate) async fn stopped(&self) {
         if !self.attaches.is_empty() && timeout(CLOSE_WAIT, self.attaches.wait()).await.is_err() {
             tracing::warn!(
@@ -409,7 +404,16 @@ impl Lifecycle {
                 "a socket was still attaching when the broker stopped"
             );
         }
-        self.sockets_closed().await;
+        tokio::join!(self.sockets_closed(), async {
+            if !self.publishers.is_empty()
+                && timeout(CLOSE_WAIT, self.publishers.wait()).await.is_err()
+            {
+                tracing::warn!(
+                    endpoint = %self.endpoint.address(),
+                    "a publisher's socket has not closed in time"
+                );
+            }
+        });
     }
 
     /// Waits for the sockets being closed, before a socket of this broker listens on the endpoint.
@@ -441,6 +445,45 @@ impl Lifecycle {
     /// Turns true when the broker shuts down.
     pub(crate) fn closing(&self) -> watch::Receiver<bool> {
         self.closing.subscribe()
+    }
+
+    /// The sender of [`closing`](Self::closing), for [`send`] to subscribe to only once it has to
+    /// wait.
+    pub(crate) const fn stops(&self) -> &watch::Sender<bool> {
+        &self.closing
+    }
+
+    /// The outlet of a publisher's socket that has just attached, and the task that closes it.
+    /// `listening` is the address it listens on itself, `dials_own` whether it dials a
+    /// subscription of this service.
+    pub(crate) fn outlet(
+        &self,
+        socket: Socket,
+        listening: Option<WireEndpoint>,
+        dials_own: bool,
+    ) -> Outlet {
+        let (released, release) = oneshot::channel();
+        let dials_own = Arc::new(AtomicBool::new(dials_own));
+        self.publishers.spawn_on(
+            close_publisher(
+                socket.clone(),
+                release,
+                self.closing(),
+                Arc::clone(&dials_own),
+                Arc::from(self.endpoint.address()),
+            ),
+            &self.runtime,
+        );
+        Outlet {
+            socket,
+            publishing: Some(Arc::new(Publishing {
+                address: StdMutex::new(listening),
+                dials_own,
+                addresses: self.closing_sockets.clone(),
+                released,
+            })),
+            gone: CancellationToken::new(),
+        }
     }
 
     /// Attaches a receiving socket for `subscription` per the endpoint's side, recording the
@@ -729,64 +772,117 @@ pub(crate) struct Attachment {
     pub(crate) listening: Option<WireEndpoint>,
 }
 
-/// A sending socket, and the listener it holds when it listens on the endpoint itself.
+/// A sending socket, and what the publishers that send through it share.
 #[derive(Debug)]
 pub(crate) struct Outlet {
     pub(crate) socket: Socket,
     /// Read and written only when a subscription of this service takes the endpoint over, and when
     /// the publisher goes. Shared by every publisher that sends through the same listening socket,
-    /// so the listener is given up once.
-    listening: Option<Arc<OwnAddress>>,
+    /// so the listener is given up once. Empty only once dropped.
+    publishing: Option<Arc<Publishing>>,
     /// Cancelled once this publisher has gone and its socket, if it was the last to send through a
     /// listening one, is with the closer.
     gone: CancellationToken,
 }
 
-/// The address a publisher's socket listens on, until a subscription takes it over.
+/// What [`close_publisher`] is told about its socket.
 #[derive(Debug)]
-struct OwnAddress {
+struct Publishing {
+    /// The address the socket listens on, until a subscription takes it over.
     address: StdMutex<Option<WireEndpoint>>,
-    closer: Closer,
+    dials_own: Arc<AtomicBool>,
+    /// The tracker of the sockets whose addresses whoever listens next waits for.
+    addresses: TaskTracker,
+    /// Sent once the last publisher has gone, with the token that holds the address's place in
+    /// `addresses` until the socket has closed.
+    released: oneshot::Sender<Option<TaskTrackerToken>>,
 }
 
-/// The last publisher to go closes a socket that still listens, tracked by the broker, so whoever
-/// listens next waits for the address.
+/// The one way a publisher's socket closes, listening or dialing, whether its publishers went
+/// first or the broker's stop did.
+///
+/// In a running service the socket delivers what it accepted for as long as that takes. A stop
+/// gives it [`CLOSE_LINGER`] more, counted from the stop, and what its peers have not taken by
+/// then is lost. A socket that dials a subscription of this service is not waited for: nobody
+/// reads it once the service stops.
+async fn close_publisher(
+    socket: Socket,
+    mut release: oneshot::Receiver<Option<TaskTrackerToken>>,
+    closing: watch::Receiver<bool>,
+    dials_own: Arc<AtomicBool>,
+    endpoint: Arc<str>,
+) {
+    // A token sent after the stop stays in the channel, which lives as long as this task.
+    let _address = tokio::select! {
+        address = &mut release => address.ok().flatten(),
+        () = dial::shutdown(closing.clone()) => None,
+    };
+    if *closing.borrow() && dials_own.load(Ordering::Acquire) {
+        return;
+    }
+    let abort = socket.clone();
+    let mut close = pin!(socket.close_with_linger(None));
+    let ended = tokio::select! {
+        ended = &mut close => Some(ended),
+        () = dial::shutdown(closing) => None,
+    };
+    let ended = match ended {
+        Some(ended) => ended,
+        None if dials_own.load(Ordering::Acquire) => return,
+        None => {
+            if let Ok(ended) = timeout(CLOSE_LINGER, &mut close).await {
+                ended
+            } else {
+                tracing::warn!(
+                    %endpoint,
+                    "a publisher's socket was closed at the stop's time limit: what its peers had \
+                     not taken by then is lost"
+                );
+                // Zero linger ends the close that is under way, on any clone.
+                if let Err(err) = abort.close_with_linger(Some(Duration::ZERO)).await {
+                    tracing::warn!(%endpoint, error = %err, "a socket did not close cleanly");
+                }
+                close.await
+            }
+        }
+    };
+    if let Err(err) = ended {
+        tracing::warn!(%endpoint, error = %err, "a socket did not close cleanly");
+    }
+}
+
+/// The last publisher to go hands its socket to [`close_publisher`], and the address of one that
+/// still listens is waited for by whoever listens next.
 impl Drop for Outlet {
     fn drop(&mut self) {
-        if let Some(own) = self.listening.take().and_then(Arc::into_inner) {
-            let listens = own
+        if let Some(publishing) = self.publishing.take().and_then(Arc::into_inner) {
+            let listens = publishing
                 .address
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some();
-            if listens {
-                own.closer.close_listening(self.socket.clone());
-            }
+            let address = listens.then(|| publishing.addresses.token());
+            // Nobody takes it once the broker's runtime has gone, and the socket with it.
+            let _ = publishing.released.send(address);
         }
         self.gone.cancel();
     }
 }
 
 impl Outlet {
-    pub(crate) fn new(socket: Socket, listening: Option<WireEndpoint>, closer: Closer) -> Self {
-        Self {
-            socket,
-            listening: listening.map(|address| {
-                Arc::new(OwnAddress {
-                    address: StdMutex::new(Some(address)),
-                    closer,
-                })
-            }),
-            gone: CancellationToken::new(),
-        }
-    }
-
     /// The same socket and listener, for another publisher that sends through them.
     fn share(&self) -> Self {
         Self {
             socket: self.socket.clone(),
-            listening: self.listening.clone(),
+            publishing: self.publishing.clone(),
             gone: CancellationToken::new(),
+        }
+    }
+
+    /// Records that the socket dials a subscription of this service.
+    fn dial_own(&self) {
+        if let Some(publishing) = &self.publishing {
+            publishing.dials_own.store(true, Ordering::Release);
         }
     }
 
@@ -796,8 +892,9 @@ impl Outlet {
     /// Answers whether this call gave the listener up: a publisher sharing the socket with one
     /// that already did finds nothing left to close.
     async fn unlisten(&self) -> bool {
-        let listening = self.listening.as_ref().and_then(|own| {
-            own.address
+        let listening = self.publishing.as_ref().and_then(|publishing| {
+            publishing
+                .address
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
@@ -923,6 +1020,9 @@ impl Attached {
                     "the subscription that took over a publisher's endpoint sent no filter"
                 );
             }
+        }
+        if let Some(outlet) = self.socket.socket() {
+            outlet.dial_own();
         }
         let _ = self.local.set(listener.subscription.clone());
     }
@@ -1058,10 +1158,11 @@ pub(crate) fn dials_the_sender(
 
 /// Hands `message` to `socket` under `name`.
 ///
-/// A queue with room takes it at once, without a look at the clock. A full one waits for room, as
-/// long as a peer is attached. A socket that listens gives the message back once it has had no
-/// peer for [`PEER_WINDOW`]; a send on the connect side is queued to the peer before it is up, so
-/// it waits only for room.
+/// A queue with room takes it at once, without a look at the clock or at the broker. A full one
+/// waits for room, as long as a peer is attached. A socket that listens gives the message back
+/// once it has had no peer for [`PEER_WINDOW`]; a send on the connect side is queued to the peer
+/// before it is up, so it waits only for room. A waiting send ends with the broker's stop, which
+/// `closing` announces, and gives the message back.
 ///
 /// # Cancel safety
 ///
@@ -1070,60 +1171,68 @@ pub(crate) fn dials_the_sender(
 pub(crate) async fn send(
     socket: &Socket,
     waits: Waits<'_>,
+    closing: &watch::Sender<bool>,
     name: &str,
     message: Message,
 ) -> Result<(), Unsent> {
     let message = match socket.try_send(message) {
         Ok(()) => return Ok(()),
         Err(TrySendError::Full(message)) => message,
-        Err(TrySendError::Closed) => return Err(SendFailure::Closed.into_unsent(name)),
+        Err(TrySendError::Closed) => return Err(SendFailure::Stopped(None).into_unsent(name)),
         Err(TrySendError::Error(err)) => {
             return Err(SendFailure::Wire(err.to_string()).into_unsent(name));
         }
     };
-    let sent = match waits {
-        Waits::ForPeer(peers) => wait_beside_peers(socket, peers, message).await,
-        Waits::ForRoom => socket
-            .send(message)
-            .await
-            .map_err(|err| SendFailure::Wire(err.to_string())),
-    };
-    sent.map_err(|failure| failure.into_unsent(name))
+    wait_for_room(socket, waits, closing.subscribe(), message)
+        .await
+        .map_err(|failure| failure.into_unsent(name))
 }
 
-/// Waits for a listening socket to take `message`, for as long as it has a peer and for
-/// [`PEER_WINDOW`] after the last one has left.
+/// Waits for `socket` to take `message`, until the broker stops and, on a socket that listens,
+/// for as long as it has a peer and for [`PEER_WINDOW`] after the last one has left.
 ///
 /// The message is offered with `try_send`, which takes it or hands it back, rather than left to a
 /// send future that could not be abandoned without losing it. Between offers nothing is polled:
 /// the client signals room and a change of its connections.
-async fn wait_beside_peers(
+async fn wait_for_room(
     socket: &Socket,
-    peers: &PeerWatch,
+    waits: Waits<'_>,
+    mut closing: watch::Receiver<bool>,
     mut message: Message,
 ) -> Result<(), SendFailure> {
     let mut alone_until = None;
     loop {
+        // Asked before the message is offered again: a socket that has closed keeps it.
+        if *closing.borrow() {
+            return Err(SendFailure::Stopped(Some(message)));
+        }
         // Taken before the peers are asked for, so a change after the answer wakes the wait.
         let generation = socket.connections_generation();
         message = match socket.try_send(message) {
             Ok(()) => return Ok(()),
             Err(TrySendError::Full(message)) => message,
-            Err(TrySendError::Closed) => return Err(SendFailure::Closed),
+            Err(TrySendError::Closed) => return Err(SendFailure::Stopped(None)),
             Err(TrySendError::Error(err)) => return Err(SendFailure::Wire(err.to_string())),
         };
-        if peers.confirmed(generation) || socket.wait_connected(1, Duration::ZERO).await.is_ok() {
-            peers.confirm(generation);
-            alone_until = None;
-        } else if Instant::now() >= *alone_until.get_or_insert_with(|| Instant::now() + PEER_WINDOW)
-        {
-            return Err(SendFailure::NoPeer(message));
+        if let Waits::ForPeer(peers) = waits {
+            if peers.confirmed(generation) || socket.wait_connected(1, Duration::ZERO).await.is_ok()
+            {
+                peers.confirm(generation);
+                alone_until = None;
+            } else if Instant::now()
+                >= *alone_until.get_or_insert_with(|| Instant::now() + PEER_WINDOW)
+            {
+                return Err(SendFailure::NoPeer(message));
+            }
         }
         let changed = async {
             tokio::select! {
                 () = socket.wait_send_ready() => {}
                 // An error means the socket closed, which the next offer reports.
-                _ = socket.connections_changed(generation) => {}
+                _ = socket.connections_changed(generation),
+                    if matches!(waits, Waits::ForPeer(_)) => {}
+                // The sender is borrowed for as long as this waits.
+                _ = closing.changed() => {}
             }
         };
         match alone_until {
@@ -1178,6 +1287,8 @@ pub(crate) enum SendFailure {
     NoResponder(Message),
     /// The socket is closed.
     Closed,
+    /// The broker stopped. The frames come back unless the socket had already closed.
+    Stopped(Option<Message>),
     /// The socket refused the message for another reason.
     Wire(String),
 }
@@ -1185,6 +1296,12 @@ pub(crate) enum SendFailure {
 impl SendFailure {
     pub(crate) fn into_unsent(self, name: &str) -> Unsent {
         let (reason, frames) = match self {
+            Self::Stopped(frames) => {
+                return Unsent {
+                    error: ZmqError::NotConnected,
+                    frames,
+                };
+            }
             Self::NoPeer(frames) => ("no connected peer".to_owned(), Some(frames)),
             Self::Unread(frames) => (
                 "the requester does not read its answers: its queue is full".to_owned(),
@@ -1362,6 +1479,7 @@ mod tests {
         let unsent = send(
             &socket,
             Waits::ForPeer(&PeerWatch::default()),
+            &watch::Sender::new(false),
             "jobs",
             Message::single(Bytes::from_static(b"{}")),
         )
@@ -1389,6 +1507,7 @@ mod tests {
         send(
             &socket,
             Waits::ForRoom,
+            &watch::Sender::new(false),
             "jobs",
             Message::single(Bytes::from_static(b"{}")),
         )
