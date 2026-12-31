@@ -502,9 +502,10 @@ impl<Role: EndpointRole, Env: Envelope> ConnectedBroker for ConnectedZmqQueue<Ro
     type Error = ZmqError;
     type Closed = ();
 
-    /// Closes the connection, and returns once the sockets of the subscriptions already dropped
-    /// have let their addresses go, so the next broker binds them at once. A queue subscription
-    /// still open keeps its address until it is dropped. The wait is bounded.
+    /// Closes the connection, and returns once the sockets of the subscriptions and publishers
+    /// already dropped have let their addresses go, so the next broker binds them at once. A
+    /// queue subscription still open keeps its address until it is dropped, and so does a
+    /// publisher that listens on the endpoint itself. The wait is bounded.
     async fn shutdown(self) -> Result<(), Self::Error> {
         self.lifecycle.close();
         self.lifecycle.stopped().await;
@@ -739,7 +740,7 @@ async fn attach(lifecycle: &SharedLifecycle, deadline: Instant) -> Result<Attach
         .local
         .map(|listener| listener.subscription.clone());
     let listens = attachment.listening.is_some();
-    let outlet = Outlet::new(socket, attachment.listening);
+    let outlet = Outlet::new(socket, attachment.listening, lifecycle.closer());
     Ok(Attached::new(Sender::Socket(outlet), local, listens, false))
 }
 

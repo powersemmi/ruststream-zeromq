@@ -16,7 +16,7 @@ use omq_tokio::{
 };
 use ruststream::{Settle, Subscriber, nonzero};
 use tokio::runtime::Handle;
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::{OnceCell, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::task::TaskTracker;
 
@@ -84,6 +84,21 @@ impl Closer {
                         "a socket was closed at its time limit: what its peers had not taken by \
                          then is lost"
                     );
+                }
+            },
+            &self.runtime,
+        );
+    }
+
+    /// Closes a publisher's socket that listens on the endpoint. It delivers what it accepted for
+    /// as long as that takes, as every publisher's socket does: whoever wants the address stops
+    /// waiting first.
+    fn close_listening(&self, socket: Socket) {
+        let endpoint = Arc::clone(&self.endpoint);
+        self.tracked.spawn_on(
+            async move {
+                if let Err(err) = socket.close_with_linger(None).await {
+                    tracing::warn!(%endpoint, error = %err, "a socket did not close cleanly");
                 }
             },
             &self.runtime,
@@ -313,14 +328,21 @@ impl Lifecycle {
         Output: Send + 'static,
     {
         let running = self.attaches.token();
-        // The token goes with the outcome and is dropped after it: an outcome nobody takes has
-        // handed its socket to the closer by the time the attach counts as over.
-        let attaching = self.runtime.spawn(async move { (attach.await, running) });
+        let (answer, outcome) = oneshot::channel();
+        let attaching = self.runtime.spawn(async move {
+            // An outcome nobody takes is dropped here, so its socket is with the closer by the
+            // time the attach counts as over. One whose caller is there but does not poll holds
+            // no stop up.
+            drop(answer.send(attach.await));
+            drop(running);
+        });
+        if let Ok(outcome) = outcome.await {
+            return outcome;
+        }
         match attaching.await {
-            Ok((outcome, _running)) => outcome,
             Err(err) if err.is_panic() => panic::resume_unwind(err.into_panic()),
             // Cancelled only by that runtime shutting down, which takes the broker with it.
-            Err(_) => Err(ZmqError::NotConnected),
+            _ => Err(ZmqError::NotConnected),
         }
     }
 
@@ -624,10 +646,10 @@ impl Lifecycle {
 
     /// Attaches a sending socket to `target`, a place [`send_target`](Self::send_target) named.
     ///
-    /// A socket that listens waits for a closed subscription to let the address go, as the next
-    /// subscription does. A dial to a name nobody knows yet is repeated until `deadline`, and fails
-    /// there with a [`ZmqError::Send`] under the address, for the publisher to put the message's
-    /// name on.
+    /// A socket that listens waits for a closed subscription or a dropped publisher to let the
+    /// address go, as the next subscription does. A dial to a name nobody knows yet is repeated
+    /// until `deadline`, and fails there with a [`ZmqError::Send`] under the address, for the
+    /// publisher to put the message's name on.
     pub(crate) async fn attach_to(
         &self,
         socket: &Socket,
@@ -685,21 +707,51 @@ pub(crate) struct Attachment {
     pub(crate) listening: Option<WireEndpoint>,
 }
 
-/// A sending socket, and the address it listens on when it listens on the endpoint itself.
+/// A sending socket, and the listener it holds when it listens on the endpoint itself.
 #[derive(Debug)]
 pub(crate) struct Outlet {
     pub(crate) socket: Socket,
-    /// Read and written only when a subscription of this service takes the endpoint over. Shared
-    /// by every publisher that sends through the same listening socket, so the listener is given
-    /// up once.
-    listening: Arc<StdMutex<Option<WireEndpoint>>>,
+    /// Read and written only when a subscription of this service takes the endpoint over, and when
+    /// the publisher goes. Shared by every publisher that sends through the same listening socket,
+    /// so the listener is given up once.
+    listening: Option<Arc<OwnAddress>>,
+}
+
+/// The address a publisher's socket listens on, until a subscription takes it over.
+#[derive(Debug)]
+struct OwnAddress {
+    address: StdMutex<Option<WireEndpoint>>,
+    closer: Closer,
+}
+
+/// The last publisher to go closes a socket that still listens, tracked by the broker, so whoever
+/// listens next waits for the address.
+impl Drop for Outlet {
+    fn drop(&mut self) {
+        let Some(own) = self.listening.take().and_then(Arc::into_inner) else {
+            return;
+        };
+        let listens = own
+            .address
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        if listens {
+            own.closer.close_listening(self.socket.clone());
+        }
+    }
 }
 
 impl Outlet {
-    pub(crate) fn new(socket: Socket, listening: Option<WireEndpoint>) -> Self {
+    pub(crate) fn new(socket: Socket, listening: Option<WireEndpoint>, closer: Closer) -> Self {
         Self {
             socket,
-            listening: Arc::new(StdMutex::new(listening)),
+            listening: listening.map(|address| {
+                Arc::new(OwnAddress {
+                    address: StdMutex::new(Some(address)),
+                    closer,
+                })
+            }),
         }
     }
 
@@ -707,7 +759,7 @@ impl Outlet {
     fn share(&self) -> Self {
         Self {
             socket: self.socket.clone(),
-            listening: Arc::clone(&self.listening),
+            listening: self.listening.clone(),
         }
     }
 
@@ -717,11 +769,12 @@ impl Outlet {
     /// Answers whether this call gave the listener up: a publisher sharing the socket with one
     /// that already did finds nothing left to close.
     async fn unlisten(&self) -> bool {
-        let listening = self
-            .listening
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let listening = self.listening.as_ref().and_then(|own| {
+            own.address
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        });
         let Some(listening) = listening else {
             return false;
         };
