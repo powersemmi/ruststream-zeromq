@@ -1087,34 +1087,36 @@ impl Attached {
     /// filter, as at an attach. A publisher sharing its socket with one that dials reaches the
     /// subscription through that dial.
     async fn rejoin(&self, listener: &Arc<Listener>, gave_up: Option<GaveUp>) {
-        if gave_up.is_some()
-            && let Some(outlet) = self.socket.socket()
-        {
-            let before = outlet
-                .socket
-                .wait_subscribed(0, PEER_WINDOW)
-                .await
-                .unwrap_or(0);
-            if let Err(err) = outlet.socket.connect(listener.address.as_str()).await {
-                tracing::warn!(
-                    endpoint = %listener.address,
-                    error = %err,
-                    "a publisher could not dial the subscription that took over its endpoint"
-                );
-                return;
-            }
-            if self.filters
-                && let Err(err) = outlet.socket.wait_subscribed(before + 1, PEER_WINDOW).await
-            {
-                tracing::warn!(
-                    endpoint = %listener.address,
-                    error = %err,
-                    "the subscription that took over a publisher's endpoint sent no filter"
-                );
-            }
-        }
         if let Some(outlet) = self.socket.socket() {
+            let gave_listener_up = gave_up.is_some();
+            // Before the dial: the publishers that share the socket share this record, and after
+            // a dial that failed the next of them, which gave nothing up, would be the one to
+            // write it. A stop would then not wait for the peers the listener accepted.
             outlet.dial_own(listener, gave_up.and_then(|gave_up| gave_up.accepted_up_to));
+            if gave_listener_up {
+                let before = outlet
+                    .socket
+                    .wait_subscribed(0, PEER_WINDOW)
+                    .await
+                    .unwrap_or(0);
+                if let Err(err) = outlet.socket.connect(listener.address.as_str()).await {
+                    tracing::warn!(
+                        endpoint = %listener.address,
+                        error = %err,
+                        "a publisher could not dial the subscription that took over its endpoint"
+                    );
+                    return;
+                }
+                if self.filters
+                    && let Err(err) = outlet.socket.wait_subscribed(before + 1, PEER_WINDOW).await
+                {
+                    tracing::warn!(
+                        endpoint = %listener.address,
+                        error = %err,
+                        "the subscription that took over a publisher's endpoint sent no filter"
+                    );
+                }
+            }
         }
         let _ = self.local.set(listener.subscription.clone());
     }
