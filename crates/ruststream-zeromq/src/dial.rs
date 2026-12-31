@@ -234,7 +234,8 @@ impl Drop for Departed {
     }
 }
 
-/// The task dialing for a subscription. Dropping it, with the subscription, ends the dialing.
+/// A task that dials. Dropping it ends the dialing: the one that looks a name up goes with its
+/// subscription, and a responder's redial with the ROUTER.
 #[derive(Debug)]
 pub(crate) struct Dialing(AbortHandle);
 
@@ -261,12 +262,12 @@ where
     spawn(address, closing, attempt, None)
 }
 
-/// [`in_background`], and with `kept` again each time the connection is gone.
+/// [`in_background`], telling `accepted` once the client has taken the address.
 fn spawn<Attempt, Looked>(
     address: String,
     closing: watch::Receiver<bool>,
     mut attempt: Attempt,
-    kept: Option<Kept>,
+    accepted: Option<oneshot::Sender<()>>,
 ) -> (Dialing, oneshot::Receiver<Option<Error>>)
 where
     Attempt: FnMut() -> Looked + Send + 'static,
@@ -287,10 +288,12 @@ where
             }
         });
         let outcome = tokio::select! {
-            () = shutdown(closing.clone()) => return,
+            () = shutdown(closing) => return,
             outcome = dialing => outcome,
         };
-        let failed = outcome.is_err();
+        if let Some(accepted) = accepted.filter(|_| outcome.is_ok()) {
+            let _ = accepted.send(());
+        }
         match (answer.take(), outcome) {
             (Some(answer), outcome) => {
                 let _ = answer.send(outcome.err());
@@ -301,12 +304,6 @@ where
                 "the subscription gave up dialing"
             ),
             (None, Ok(())) => {}
-        }
-        if let Some(kept) = kept.filter(|_| !failed) {
-            tokio::select! {
-                () = shutdown(closing) => {}
-                () = kept.redial() => {}
-            }
         }
     });
     (Dialing(task.abort_handle()), first)
@@ -324,11 +321,15 @@ pub(crate) fn subscription(
 
 /// Dials `address` for a responder through its ROUTER `socket`, which does not reconnect by
 /// itself: as [`in_background`] does, and again after every connection that ends.
+///
+/// The second [`Dialing`] is the one that dials again. It is kept for as long as the ROUTER, which
+/// answers after its subscription has closed too: a requester that reconnects under its name
+/// meanwhile still gets its answer.
 pub(crate) fn responder(
     socket: &Socket,
     address: &str,
     closing: watch::Receiver<bool>,
-) -> (Dialing, oneshot::Receiver<Option<Error>>) {
+) -> (Dialing, oneshot::Receiver<Option<Error>>, Dialing) {
     // Subscribed before the first dial, so that its end is heard.
     let kept = Kept {
         socket: socket.clone(),
@@ -337,7 +338,21 @@ pub(crate) fn responder(
     };
     let (dialed, to) = (socket.clone(), address.to_owned());
     let attempt = move || connect(&dialed, &to);
-    spawn(address.to_owned(), closing, attempt, Some(kept))
+    let (accepted, dialed) = oneshot::channel();
+    let (dialing, first) = spawn(address.to_owned(), closing.clone(), attempt, Some(accepted));
+    let redialing = tokio::spawn(async move {
+        let redialing = async {
+            // An error means the first dial was given up or refused: there is nothing to repeat.
+            if dialed.await.is_ok() {
+                kept.redial().await;
+            }
+        };
+        tokio::select! {
+            () = shutdown(closing) => {}
+            () = redialing => {}
+        }
+    });
+    (dialing, first, Dialing(redialing.abort_handle()))
 }
 
 /// Why a caller that waits has no connection.
@@ -548,7 +563,7 @@ mod tests {
             .expect("binds")
             .to_string();
         let (_closed, closing) = watch::channel(false);
-        let (_dialing, _first) = responder(&socket, &at, closing);
+        let (_dialing, _first, _redialing) = responder(&socket, &at, closing);
         for round in 0..5 {
             timeout(HUNG, peer.send(Message::from("ask")))
                 .await

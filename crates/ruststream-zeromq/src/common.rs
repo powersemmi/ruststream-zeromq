@@ -573,17 +573,19 @@ impl Lifecycle {
                 .map(Held::endpoint),
             Side::Connect => {
                 let address = self.endpoint.address();
-                let dial = if socket.socket_type() == SocketType::Router {
-                    dial::responder
+                let (dialing, first, redialing) = if socket.socket_type() == SocketType::Router {
+                    let (dialing, first, redialing) =
+                        dial::responder(socket, address, self.closing());
+                    (dialing, first, Some(redialing))
                 } else {
-                    dial::subscription
+                    let (dialing, first) = dial::subscription(socket, address, self.closing());
+                    (dialing, first, None)
                 };
-                let (dialing, first) = dial(socket, address, self.closing());
                 if let Ok(Ok(Some(refused))) = timeout(PEER_WINDOW, first).await {
                     return Err(dial::refused(address, refused));
                 }
                 let _ = self.dialer.set(subscription.to_owned());
-                Ok(Held::dialing(dialing))
+                Ok(Held::dialing(dialing, redialing))
             }
         }
     }
@@ -1339,6 +1341,7 @@ impl Drop for BoundSlot {
 pub(crate) struct Held {
     _endpoint: Option<BoundSlot>,
     _dialing: Option<Dialing>,
+    redialing: Option<Dialing>,
 }
 
 impl Held {
@@ -1346,14 +1349,21 @@ impl Held {
         Self {
             _endpoint: Some(slot),
             _dialing: None,
+            redialing: None,
         }
     }
 
-    fn dialing(dialing: Dialing) -> Self {
+    fn dialing(dialing: Dialing, redialing: Option<Dialing>) -> Self {
         Self {
             _endpoint: None,
             _dialing: Some(dialing),
+            redialing,
         }
+    }
+
+    /// Takes the redial of a responder that dials, which goes on after the subscription closes.
+    pub(crate) const fn take_redialing(&mut self) -> Option<Dialing> {
+        self.redialing.take()
     }
 }
 
