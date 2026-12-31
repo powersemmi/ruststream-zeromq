@@ -1225,8 +1225,9 @@ macro_rules! a_dropped_publisher_frees_the_address {
         }
 
         /// A publish that is still there but no longer polled, as the losing arm of a `select!`,
-        /// has nothing left for a stop to wait for once its socket is attached.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        /// has nothing left for a stop to wait for once its socket is attached. On one thread, so
+        /// that the attach cannot finish before the first poll returns.
+        #[tokio::test]
         async fn $unpolled() {
             let address = address();
             let connected = <$broker>::new(ZmqEndpoint::bind(address.clone()))
