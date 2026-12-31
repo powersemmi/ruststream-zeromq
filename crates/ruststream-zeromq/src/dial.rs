@@ -1,16 +1,19 @@
-//! Dialing a peer whose name no resolver knows yet.
+//! Dialing for a subscription: a name no resolver knows yet, and the redials of a responder.
 //!
 //! The client looks a name up when it is asked to connect, and refuses the connect where the
 //! lookup finds nothing. A connect it has accepted keeps the name and looks it up again at every
 //! reconnect, so only that first lookup is repeated here and nothing is resolved in this crate.
+//!
+//! A responder's ROUTER is the exception: the client would keep an answer for whoever listens at
+//! the address next, so it does not reconnect, and every connection after the first is dialed here.
 
 use std::future::Future;
 use std::time::Duration;
 
-use omq_tokio::{Error, Socket};
+use omq_tokio::{Error, MonitorEvent, MonitorRecvError, MonitorStream, Options, Socket};
 use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::error::{ZmqError, box_err};
 
@@ -67,6 +70,85 @@ pub(crate) async fn shutdown(mut closing: watch::Receiver<bool>) {
     let _ = closing.wait_for(|closed| *closed).await;
 }
 
+/// How often a responder looks at a connection that is up. The client's events report its end at
+/// once, so the look is only for one that was missed, and a quiet responder wakes this often.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// How old a dial that shows no connection has to be before it is taken to be over, where nothing
+/// has said so. The client lists a connection only after its handshake, so a dial is left the time
+/// the client gives a handshake, and a second more for the connect.
+fn handshake_over() -> Duration {
+    let handshake = Options::default().handshake_timeout;
+    handshake.map_or(Duration::MAX, |time| {
+        time.saturating_add(Duration::from_secs(1))
+    })
+}
+
+/// The connection of a responder's ROUTER, watched to dial it again once it is gone.
+#[derive(Debug)]
+struct Kept {
+    socket: Socket,
+    address: String,
+    /// Wakes the watch before its time, and reports the end of a dial that never connected.
+    events: MonitorStream,
+}
+
+impl Kept {
+    /// Waits until the dial just made has left no connection. `false` once the socket is closed.
+    async fn lost(&mut self) -> bool {
+        let dialed = Instant::now();
+        let over = handshake_over();
+        let mut up = false;
+        loop {
+            let pause = if up { LOOK } else { RECONNECT };
+            match timeout(pause, self.events.recv()).await {
+                // The client says the dial is over: a refused connect, a handshake that failed,
+                // or a connection that broke.
+                Ok(Ok(
+                    MonitorEvent::ConnectStopped { .. }
+                    | MonitorEvent::HandshakeFailed { .. }
+                    | MonitorEvent::Disconnected { .. },
+                )) => return true,
+                Ok(Err(MonitorRecvError::Closed)) => return false,
+                _ => {}
+            }
+            let Ok(peers) = self.socket.connections().await else {
+                return false;
+            };
+            if peers.iter().any(|peer| !peer.ended) {
+                up = true;
+            } else if up || dialed.elapsed() >= over {
+                return true;
+            }
+        }
+    }
+
+    /// Dials again, a pause after each connection that is gone, until the socket is closed.
+    async fn redial(mut self) {
+        while self.lost().await {
+            sleep(RECONNECT).await;
+            // Gives up whatever is left of the last dial, so there are never two connections. What
+            // was said about that one goes with the old reader: read after the next dial, it would
+            // cut that one off.
+            let _ = self.socket.disconnect(self.address.as_str()).await;
+            self.events = self.socket.monitor();
+            let attempt = || connect(&self.socket, &self.address);
+            // At the client's own pace, and as silent as its redials.
+            match until_found(RECONNECT, attempt, |_, _| {}).await {
+                Ok(()) => {}
+                Err(Error::Closed) => return,
+                // By the client's code only its closing refuses an address it has accepted before.
+                // No dial is under way now, so the next one follows when this one counts as over.
+                Err(err) => tracing::warn!(
+                    endpoint = %self.address,
+                    error = %err,
+                    "the responder could not dial its requester again; it tries again"
+                ),
+            }
+        }
+    }
+}
+
 /// The task dialing for a subscription. Dropping it, with the subscription, ends the dialing.
 #[derive(Debug)]
 pub(crate) struct Dialing(AbortHandle);
@@ -91,10 +173,24 @@ where
     Attempt: FnMut() -> Looked + Send + 'static,
     Looked: Future<Output = Result<(), Error>> + Send,
 {
+    spawn(address, closing, attempt, None)
+}
+
+/// [`in_background`], and with `kept` again each time the connection is gone.
+fn spawn<Attempt, Looked>(
+    address: String,
+    closing: watch::Receiver<bool>,
+    mut attempt: Attempt,
+    kept: Option<Kept>,
+) -> (Dialing, oneshot::Receiver<Option<Error>>)
+where
+    Attempt: FnMut() -> Looked + Send + 'static,
+    Looked: Future<Output = Result<(), Error>> + Send,
+{
     let (answer, first) = oneshot::channel();
     let task = tokio::spawn(async move {
         let mut answer = Some(answer);
-        let dialing = until_found(LONGEST_RETRY, attempt, |err, pause| {
+        let dialing = until_found(LONGEST_RETRY, &mut attempt, |err, pause| {
             tracing::warn!(
                 endpoint = %address,
                 error = %err,
@@ -106,9 +202,10 @@ where
             }
         });
         let outcome = tokio::select! {
-            () = shutdown(closing) => return,
+            () = shutdown(closing.clone()) => return,
             outcome = dialing => outcome,
         };
+        let failed = outcome.is_err();
         match (answer.take(), outcome) {
             (Some(answer), outcome) => {
                 let _ = answer.send(outcome.err());
@@ -119,6 +216,12 @@ where
                 "the subscription gave up dialing"
             ),
             (None, Ok(())) => {}
+        }
+        if let Some(kept) = kept.filter(|_| !failed) {
+            tokio::select! {
+                () = shutdown(closing) => {}
+                () = kept.redial() => {}
+            }
         }
     });
     (Dialing(task.abort_handle()), first)
@@ -132,6 +235,24 @@ pub(crate) fn subscription(
 ) -> (Dialing, oneshot::Receiver<Option<Error>>) {
     let (dialed, to) = (socket.clone(), address.to_owned());
     in_background(address.to_owned(), closing, move || connect(&dialed, &to))
+}
+
+/// Dials `address` for a responder through its ROUTER `socket`, which does not reconnect by
+/// itself: as [`in_background`] does, and again after every connection that ends.
+pub(crate) fn responder(
+    socket: &Socket,
+    address: &str,
+    closing: watch::Receiver<bool>,
+) -> (Dialing, oneshot::Receiver<Option<Error>>) {
+    // Subscribed before the first dial, so that its end is heard.
+    let kept = Kept {
+        socket: socket.clone(),
+        address: address.to_owned(),
+        events: socket.monitor(),
+    };
+    let (dialed, to) = (socket.clone(), address.to_owned());
+    let attempt = move || connect(&dialed, &to);
+    spawn(address.to_owned(), closing, attempt, Some(kept))
 }
 
 /// Why a caller that waits has no connection.
@@ -207,7 +328,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use omq_tokio::{Context, Message, Options, SocketType};
+    use omq_tokio::{Context, Message, SocketType};
     use tokio::sync::mpsc;
     use tokio::task::yield_now;
     use tokio::time::{advance, timeout};
@@ -262,6 +383,30 @@ mod tests {
             .expect("receives");
         assert_eq!(received, Message::from("order"));
         assert_eq!(lookups.load(Ordering::SeqCst), 3);
+    }
+
+    /// A connection that is gone is noticed by the state of the socket, so no event has to arrive:
+    /// these come from a socket where nothing happens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_connection_is_noticed_with_every_event_missed() {
+        let context = Context::current();
+        let peer = context.socket(SocketType::Dealer, Options::default());
+        let bound = peer.bind("tcp://127.0.0.1:0").await.expect("binds");
+        let socket = context.socket(SocketType::Router, Options::default());
+        let deaf = context.socket(SocketType::Router, Options::default());
+        let mut kept = Kept {
+            events: deaf.monitor(),
+            address: bound.to_string(),
+            socket: socket.clone(),
+        };
+        socket.connect(bound).await.expect("accepted");
+        let watch = tokio::spawn(async move { kept.lost().await });
+        socket.wait_connected(1, HUNG).await.expect("connects");
+        // Past the watch's next look, which is what tells it that the connection was up.
+        sleep(RECONNECT * 3).await;
+        peer.close().await.expect("leaves");
+        let lost = timeout(handshake_over() / 2, watch).await.expect("noticed");
+        assert!(lost.expect("the watch ends"));
     }
 
     /// Dials a name that never appears, reporting each lookup.

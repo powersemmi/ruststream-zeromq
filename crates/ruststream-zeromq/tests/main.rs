@@ -12,6 +12,7 @@ mod broken_connection;
 mod cancel_safety;
 mod conformance_zmq;
 mod connect_runtime;
+mod dialing_responder;
 mod endpoint_paired_twice;
 mod envelopes;
 mod harness_zmq;
