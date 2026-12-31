@@ -25,6 +25,7 @@ One still held at the shutdown drops what it had queued for the subscription onc
 One already dropped keeps it while peers that dialed it are connected, so when only the closed subscription has something queued, the shutdown may wait its five seconds for nothing.
 The same holds for either when the code that calls `shutdown` still has the subscription open and does not read it.
 With no such peer, what is queued for a closed subscription is dropped by the shutdown, so the next broker on the address gets none of it.
+Another process that has taken the address of the closed subscription, and that the publisher is connected to at the shutdown, is a peer like any other: it gets what is queued, within the same five seconds.
 
 The shutdown returns once the sockets of its dropped subscriptions and publishers have let their addresses go, so the next broker binds them at once.
 It waits a second at most for an address that its closed socket has not let go.

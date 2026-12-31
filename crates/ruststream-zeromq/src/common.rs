@@ -1,5 +1,6 @@
 //! Machinery shared by the three socket patterns.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::{Future, pending};
 use std::num::NonZeroUsize;
@@ -12,7 +13,8 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use omq_tokio::{
-    Context, Endpoint as WireEndpoint, Message, Options, Socket, SocketType, TrySendError,
+    Context, Endpoint as WireEndpoint, Message, MonitorEvent, MonitorRecvError, MonitorStream,
+    MonitorTryRecvError, Options, Socket, SocketType, TrySendError,
 };
 use ruststream::{Settle, Subscriber, nonzero};
 use tokio::runtime::Handle;
@@ -56,6 +58,10 @@ pub(crate) const CLOSE_LINGER: Duration = PEER_WINDOW;
 const CLOSE_WAIT: Duration = CLOSE_LINGER
     .saturating_add(Duration::from_secs(1))
     .saturating_add(FREE_WAIT);
+
+/// How long a connection to a closed subscription of this service may take to end. One that is up
+/// after that leads to another process that listens at the address now.
+const OWN_CONNECTION_ENDS: Duration = Duration::from_millis(500);
 
 /// Closes the sockets of subscriptions and responders on the broker's runtime, tracked until each
 /// has let its address go. A publisher's socket is closed by [`close_publisher`].
@@ -851,12 +857,13 @@ struct Publishing {
 /// subscription of this service has the same time while a subscription is open at that address,
 /// and the stop does not wait for it: nobody reads that subscription once the service stops. With
 /// none open there, the stop closes such a socket at once: what it has queued could only reach
-/// whoever listens on the address next.
+/// whoever listens on the address next. Another process that listens there by then, and that the
+/// socket is connected to, is a peer like any other and is waited for.
 ///
 /// While peers that dialed the socket are connected, a stop waits for them. It cannot tell what is
 /// queued for them from what is queued for the subscription, so it may wait out the limit for the
-/// latter, unless the publisher is still held and no subscription is open at that address: then the
-/// socket leaves it first.
+/// latter, unless the publisher is still held and nobody listens at that address: then the socket
+/// leaves it first.
 async fn close_publisher(
     socket: Socket,
     mut release: oneshot::Receiver<Option<TaskTrackerToken>>,
@@ -872,6 +879,7 @@ async fn close_publisher(
         () = stop(closing.clone()) => None,
     };
     let mut only_own = false;
+    let mut dialed = None;
     if let Some(own) = own.get() {
         // Asked before the close begins, which leaves nothing to ask.
         only_own = !has_accepted_peer(&socket, own.accepted_up_to).await;
@@ -880,11 +888,15 @@ async fn close_publisher(
             && !lifecycle
                 .upgrade()
                 .is_some_and(|lifecycle| lifecycle.subscribed_at(&own.listener.address))
+            && !Dialed::of(&socket, own.accepted_up_to).await.stays().await
         {
             // Drops what is queued for the closed subscription, and leaves the accepted peers.
             if let Err(err) = socket.disconnect(own.listener.address.as_str()).await {
                 tracing::warn!(%endpoint, error = %err, "a publisher could not leave its subscription");
             }
+        }
+        if only_own {
+            dialed = Some(Dialed::of(&socket, own.accepted_up_to).await);
         }
     }
     if !only_own {
@@ -919,6 +931,29 @@ async fn close_publisher(
             .upgrade()
             .is_some_and(|lifecycle| !lifecycle.subscribed_at(&own.listener.address))
     }) {
+        if let Some(dialed) = dialed {
+            let stays = tokio::select! {
+                () = &mut close => return,
+                stays = dialed.stays() => stays,
+            };
+            if stays {
+                close.await;
+                return;
+            }
+        }
+        // The client ends a close that is under way, and drops the order to while the first one is
+        // still on its way to the socket's task.
+        let under_way = async {
+            while abort
+                .connections_changed(abort.connections_generation())
+                .await
+                .is_ok()
+            {}
+        };
+        tokio::select! {
+            () = &mut close => return,
+            () = under_way => {}
+        }
         if let Err(err) = abort.close_with_linger(Some(Duration::ZERO)).await {
             tracing::warn!(%endpoint, error = %err, "a socket did not close cleanly");
         }
@@ -962,6 +997,59 @@ async fn deliver_and_close(socket: Socket, closing: watch::Receiver<bool>, endpo
     };
     if let Err(err) = ended {
         tracing::warn!(%endpoint, error = %err, "a socket did not close cleanly");
+    }
+}
+
+/// The peers a socket dialed that are connected, followed while the socket closes, when it answers
+/// no question about them.
+struct Dialed {
+    connected: BTreeSet<u64>,
+    events: MonitorStream,
+}
+
+impl Dialed {
+    /// The peers of `socket` but those it accepted, the ones with an id up to `accepted_up_to`.
+    /// Asked before the close begins.
+    async fn of(socket: &Socket, accepted_up_to: Option<u64>) -> Self {
+        // Before the list, so that no change between the two is missed.
+        let events = socket.monitor();
+        let connected = socket
+            .connections()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|peer| !peer.ended && peer.peer_info.is_some())
+            .map(|peer| peer.connection_id)
+            .filter(|id| accepted_up_to.is_none_or(|last| *id > last))
+            .collect();
+        Self { connected, events }
+    }
+
+    /// Whether one of them is still connected after [`OWN_CONNECTION_ENDS`]. Answers no as soon as
+    /// none is.
+    async fn stays(mut self) -> bool {
+        let gone = async {
+            loop {
+                // What has happened by now is counted before the answer.
+                let event = match self.events.try_recv() {
+                    Ok(event) => Ok(event),
+                    Err(MonitorTryRecvError::Empty) if self.connected.is_empty() => return,
+                    Err(_) => self.events.recv().await,
+                };
+                match event {
+                    Ok(MonitorEvent::HandshakeSucceeded { peer, .. }) => {
+                        self.connected.insert(peer.connection_id);
+                    }
+                    Ok(MonitorEvent::Disconnected { peer, .. }) => {
+                        self.connected.remove(&peer.connection_id);
+                    }
+                    // A dial repeated for long fills the events with its failures.
+                    Ok(_) | Err(MonitorRecvError::Lagged(_)) => {}
+                    Err(_) => return,
+                }
+            }
+        };
+        timeout(OWN_CONNECTION_ENDS, gone).await.is_err()
     }
 }
 
