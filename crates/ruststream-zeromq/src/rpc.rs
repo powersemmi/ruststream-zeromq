@@ -96,7 +96,7 @@ use std::future::{Future, ready};
 use std::hash::BuildHasher;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -129,7 +129,7 @@ use crate::error::ZmqError;
 #[cfg(feature = "testing")]
 use crate::in_process::Bus;
 use crate::message::{ZmqMessage, ZmqRequest};
-use crate::stalled::Stalled;
+use crate::stalled::{self, Stalled};
 
 /// The prefix of reply destinations minted by the responder subscription.
 pub(crate) const REPLY_PREFIX: &str = "zmq-reply:";
@@ -306,30 +306,36 @@ pub(crate) struct RpcShared {
     lifecycle: SharedLifecycle,
     /// What replies route through; set when a subscription attaches.
     router_tx: Arc<OnceCell<ReplyRoute>>,
-    /// The requesters that do not read their answers.
-    stalled: Arc<Stalled>,
 }
 
-/// What a reply routes through: the responder's ROUTER send half, or, in process, the transport
-/// that routes by the same identities.
+/// What a reply routes through: the send halves of the responders' ROUTERs, or, in process, the
+/// transport that routes by the same identities.
 ///
-/// Without the `testing` feature it is the send half itself: one variant, no tag, no branch.
+/// Without the `testing` feature it is the send halves themselves: one variant, no tag, no branch.
 #[derive(Clone)]
 enum ReplyRoute {
-    /// The responder's ROUTER send half; empty until the first one has attached.
-    Router(Arc<Mutex<Option<Router>>>),
+    /// In the order they attached: one on an endpoint this broker binds, one per subscription on
+    /// an endpoint it dials.
+    Router(Arc<Mutex<Vec<Router>>>),
     #[cfg(feature = "testing")]
     InProcess(Arc<Bus>),
 }
 
 #[cfg(not(feature = "testing"))]
-const _: () = assert!(size_of::<ReplyRoute>() == size_of::<Arc<Mutex<Option<Router>>>>());
+const _: () = assert!(size_of::<ReplyRoute>() == size_of::<Arc<Mutex<Vec<Router>>>>());
 
-/// A ROUTER replies go through, with the number the addresses of its anonymous peers carry. The
-/// two share one lock, so no other ROUTER gets between comparing the number and sending.
+/// A ROUTER replies go through, with the number the addresses of its anonymous peers carry.
+///
+/// It outlives its subscription, so a handler still running when the subscription closes answers
+/// through it, until another subscription opens.
 pub(crate) struct Router {
     pub(crate) socket: Socket,
     pub(crate) number: u64,
+    /// Its requesters that do not read their answers. Another ROUTER gives the same identities to
+    /// other peers, so each keeps its own.
+    pub(crate) stalled: Arc<Stalled>,
+    /// Gone once the subscription that reads the ROUTER is.
+    pub(crate) subscription: Weak<()>,
 }
 
 impl fmt::Debug for RpcShared {
@@ -534,7 +540,6 @@ impl<Env: Envelope> ZmqRpc<Env> {
                 Ok::<_, ZmqError>(RpcShared {
                     lifecycle: Arc::new(lifecycle(self.endpoint.clone())),
                     router_tx: Arc::new(OnceCell::new()),
-                    stalled: Arc::default(),
                 })
             })
             .await?
@@ -670,7 +675,7 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
             let (rx, registration) = bus.subscribe(name, move |message| {
                 read_request(&envelope, number, message)
             });
-            bus.answer_through(number);
+            bus.answer_through(number, &registration);
             let _ = self
                 .shared
                 .router_tx
@@ -698,19 +703,24 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
                 Ok((socket, held))
             })
             .await?;
-        // One responder ROUTER per pattern instance: replies route through it. A responder that
-        // reopens after the last one closed replaces it, inside the lock a reply takes anyway.
+        // Replies route through the ROUTER that read the request. A responder that opens takes the
+        // place of those that have closed, inside the lock a reply takes anyway.
         let route = self
             .shared
             .router_tx
-            .get_or_init(async || ReplyRoute::Router(Arc::new(Mutex::new(None))))
+            .get_or_init(async || ReplyRoute::Router(Arc::default()))
             .await;
         let number = random_number();
+        let open = Arc::new(());
         match route {
-            ReplyRoute::Router(router) => {
-                *router.lock().await = Some(Router {
+            ReplyRoute::Router(routers) => {
+                let mut routers = routers.lock().await;
+                routers.retain(|router| router.subscription.strong_count() > 0);
+                routers.push(Router {
                     socket: socket.clone(),
                     number,
+                    stalled: Arc::default(),
+                    subscription: Arc::downgrade(&open),
                 });
             }
             // A socket subscription never opens on a broker connected in process.
@@ -725,6 +735,7 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
                     reader: Requests {
                         envelope: self.envelope.clone(),
                         router: number,
+                        _open: open,
                     },
                     _held: held,
                 },
@@ -738,6 +749,8 @@ pub(crate) struct Requests<Env> {
     envelope: Env,
     /// The number of the ROUTER read here.
     router: u64,
+    /// Says to [`Router::subscription`] that this subscription is open.
+    _open: Arc<()>,
 }
 
 impl<Env: Envelope> Read for Requests<Env> {
@@ -782,10 +795,10 @@ pub(crate) fn read_request<Env: Envelope>(
 /// the ROUTER holds no peer under that identity.
 ///
 /// A requester that named no identity, as this crate's own does, is addressed by the number the
-/// ROUTER gave it, so its address also carries a number of that ROUTER. An answer through another
-/// one, opened since on this connection, after a restart or in another replica, is refused with
-/// [`ZmqError::Send`] and comes back with the error. A requester that named its connection is
-/// addressed by its name, on any ROUTER it has connected to.
+/// ROUTER gave it, so its address also carries a number of that ROUTER, and the answer goes through
+/// that ROUTER. Once its subscription has closed and another has opened, after a restart and in
+/// another replica the answer is refused with [`ZmqError::Send`] and comes back with the error. A
+/// requester that named its connection is addressed by its name, on any ROUTER it has connected to.
 ///
 /// A service sends requests through [`ZmqRpcRequest`](crate::ZmqRpcRequest). This publisher also
 /// carries the deprecated [`RequestReply`]: a request goes out over a DEALER socket of its own and
@@ -971,11 +984,8 @@ impl<Env: Envelope> Publisher for ZmqRpcPublisher<Env> {
         let sent = match router {
             // The ROUTER keeps a queue per requester; a full one is waited on outside the lock,
             // for a limited time.
-            ReplyRoute::Router(router) => {
-                shared
-                    .stalled
-                    .answer(router.lock().await, asked, name, message)
-                    .await
+            ReplyRoute::Router(routers) => {
+                stalled::answer(routers.lock().await, asked, name, message).await
             }
             #[cfg(feature = "testing")]
             ReplyRoute::InProcess(bus) => bus.reply(&self.envelope, asked, name, message),

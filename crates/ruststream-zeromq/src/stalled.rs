@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -18,7 +18,7 @@ use tokio::time::timeout;
 use crate::common::{PEER_WINDOW, SendFailure, Unsent};
 use crate::rpc::Router;
 
-/// The requesters marked as not reading.
+/// The requesters of one ROUTER marked as not reading.
 pub(crate) struct Stalled {
     /// How long an answer waits for room before its requester is marked: the time the crate
     /// gives a peer to show up, long enough for a requester that pauses over a batch.
@@ -41,51 +41,6 @@ impl Stalled {
             marked: AtomicUsize::new(0),
             peers: Mutex::new(HashSet::new()),
         }
-    }
-
-    /// Hands `message`, an answer behind its requester's identity, to the ROUTER in `guard`. An
-    /// answer whose address carries `asked`, another ROUTER's number, is refused.
-    ///
-    /// A queue with room takes it at once. A full one is waited on for the limit, outside the
-    /// lock, unless its requester is marked already.
-    ///
-    /// # Cancel safety
-    ///
-    /// Cancel-safe: the client takes a message whole or not at all.
-    pub(crate) async fn answer(
-        &self,
-        guard: SocketGuard<'_, Option<Router>>,
-        asked: Option<u64>,
-        name: &str,
-        message: Message,
-    ) -> Result<(), Unsent> {
-        let Some(router) = guard.as_ref() else {
-            let gone = SendFailure::Wire("no responder subscription is attached".to_owned());
-            return Err(gone.into_unsent(name));
-        };
-        if asked.is_some_and(|asked| asked != router.number) {
-            return Err(SendFailure::OtherSocket(message).into_unsent(name));
-        }
-        let socket = &router.socket;
-        let marked = (self.marked.load(Ordering::Relaxed) != 0).then(|| identity(&message));
-        let failure = match socket.try_send(message) {
-            Ok(()) => {
-                if let Some(requester) = marked {
-                    self.unmark(&requester);
-                }
-                return Ok(());
-            }
-            Err(TrySendError::Full(message)) => {
-                let socket = socket.clone();
-                drop(guard);
-                // Boxed: the client's send future is large, and every publish would carry it.
-                // The allocation is paid only when a queue is full.
-                return Box::pin(self.wait(&socket, name, message)).await;
-            }
-            Err(TrySendError::Closed) => SendFailure::Closed,
-            Err(TrySendError::Error(err)) => SendFailure::Wire(err.to_string()),
-        };
-        Err(failure.into_unsent(name))
     }
 
     /// Waits for room in the queue of the requester `message` goes to.
@@ -132,6 +87,56 @@ impl Stalled {
     }
 }
 
+/// Hands `message`, an answer behind its requester's identity, to the ROUTER numbered `asked`, or
+/// to the one opened last when the address carries no number. An answer whose number is that of no
+/// ROUTER in `guard` is refused.
+///
+/// A queue with room takes it at once. A full one is waited on for the limit, outside the lock,
+/// unless its requester is marked already.
+///
+/// # Cancel safety
+///
+/// Cancel-safe: the client takes a message whole or not at all.
+pub(crate) async fn answer(
+    guard: SocketGuard<'_, Vec<Router>>,
+    asked: Option<u64>,
+    name: &str,
+    message: Message,
+) -> Result<(), Unsent> {
+    let Some(last) = guard.last() else {
+        let gone = SendFailure::Wire("no responder subscription is attached".to_owned());
+        return Err(gone.into_unsent(name));
+    };
+    let router = asked.map_or(Some(last), |asked| {
+        guard.iter().find(|router| router.number == asked)
+    });
+    let Some(Router {
+        socket, stalled, ..
+    }) = router
+    else {
+        return Err(SendFailure::OtherSocket(message).into_unsent(name));
+    };
+    let marked = (stalled.marked.load(Ordering::Relaxed) != 0).then(|| identity(&message));
+    let failure = match socket.try_send(message) {
+        Ok(()) => {
+            if let Some(requester) = marked {
+                stalled.unmark(&requester);
+            }
+            return Ok(());
+        }
+        Err(TrySendError::Full(message)) => {
+            let (socket, stalled) = (socket.clone(), Arc::clone(stalled));
+            drop(guard);
+            // Boxed: the client's send future is large, and every publish would carry it.
+            // The allocation is paid only when a queue is full.
+            return Box::pin(stalled.wait(&socket, name, message)).await;
+        }
+        Err(TrySendError::Closed) => SendFailure::Closed,
+        Err(TrySendError::Error(err)) => SendFailure::Wire(err.to_string()),
+    };
+    Err(failure.into_unsent(name))
+}
+
 /// The identity frame an answer is addressed by.
 fn identity(message: &Message) -> Bytes {
     Bytes::copy_from_slice(message.part_slice(0).unwrap_or_default())
@@ -141,6 +146,7 @@ fn identity(message: &Message) -> Bytes {
 mod tests {
     use std::net::TcpListener;
     use std::slice;
+    use std::sync::Weak;
     use std::task::Poll;
     use std::time::Instant;
 
@@ -156,12 +162,13 @@ mod tests {
     const LIMIT: Duration = Duration::from_millis(200);
 
     struct Responder {
-        router: SocketMutex<Option<Router>>,
+        router: SocketMutex<Vec<Router>>,
+        stalled: Arc<Stalled>,
         address: String,
     }
 
     impl Responder {
-        async fn bound() -> Self {
+        async fn bound(limit: Duration) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
             let address = format!("tcp://{}", listener.local_addr().expect("the port"));
             drop(listener);
@@ -170,18 +177,21 @@ mod tests {
                 .bind(address.as_str())
                 .await
                 .expect("the ROUTER binds");
+            let stalled = Arc::new(Stalled::waiting(limit));
             Self {
-                router: SocketMutex::new(Some(Router {
+                router: SocketMutex::new(vec![Router {
                     socket: router,
                     number: 0,
-                })),
+                    stalled: Arc::clone(&stalled),
+                    subscription: Weak::new(),
+                }]),
+                stalled,
                 address,
             }
         }
 
         async fn router(&self) -> Socket {
-            let router = self.router.lock().await;
-            router.as_ref().expect("attached").socket.clone()
+            self.router.lock().await[0].socket.clone()
         }
 
         /// A requester that has said hello and reads nothing, and the identity it is known by.
@@ -197,18 +207,16 @@ mod tests {
             (peer, identity)
         }
 
-        async fn answer(&self, stalled: &Stalled, requester: &Bytes) -> Result<(), Unsent> {
+        async fn answer(&self, requester: &Bytes) -> Result<(), Unsent> {
             let message = Message::multipart([requester.clone(), vec![0; 64 * 1024].into()]);
-            stalled
-                .answer(self.router.lock().await, None, "answer", message)
-                .await
+            answer(self.router.lock().await, None, "answer", message).await
         }
 
         /// Answers until one is refused.
-        async fn fill(&self, stalled: &Stalled, requester: &Bytes) -> Unsent {
+        async fn fill(&self, requester: &Bytes) -> Unsent {
             timeout(HUNG, async {
                 loop {
-                    if let Err(refused) = self.answer(stalled, requester).await {
+                    if let Err(refused) = self.answer(requester).await {
                         break refused;
                     }
                 }
@@ -244,14 +252,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn requesters_that_come_and_go_leave_no_marks() {
-        let responder = Responder::bound().await;
-        let stalled = Stalled::waiting(LIMIT);
+        let responder = Responder::bound(LIMIT).await;
         for _ in 0..3 {
             let (peer, requester) = responder.requester().await;
-            let refused = responder.fill(&stalled, &requester).await;
+            let refused = responder.fill(&requester).await;
             assert!(refused.error.to_string().contains("does not read"));
             assert!(refused.frames.is_some(), "the answer comes back");
-            assert_eq!(marks(&stalled), slice::from_ref(&requester));
+            assert_eq!(marks(&responder.stalled), slice::from_ref(&requester));
             peer.close().await.expect("leaves");
             responder.left(&requester).await;
         }
@@ -259,26 +266,57 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_mark_goes_once_the_queue_has_room() {
-        let responder = Responder::bound().await;
-        let stalled = Stalled::waiting(LIMIT);
+        let responder = Responder::bound(LIMIT).await;
         let (peer, requester) = responder.requester().await;
-        responder.fill(&stalled, &requester).await;
+        responder.fill(&requester).await;
         timeout(HUNG, async {
-            while !marks(&stalled).is_empty() {
+            while !marks(&responder.stalled).is_empty() {
                 peer.recv().await.expect("reads");
                 // Refused while the queue is still full, taken once it has room.
-                let _ = responder.answer(&stalled, &requester).await;
+                let _ = responder.answer(&requester).await;
             }
         })
         .await
         .expect("the mark is cleared");
     }
 
+    /// Two ROUTERs number their requesters alike, and one that does not read costs the other
+    /// ROUTER's requester nothing: its full queue is still waited on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mark_is_of_one_router() {
+        let one = Responder::bound(LIMIT).await;
+        let two = Responder::bound(LIMIT).await;
+        let (_first, marked) = one.requester().await;
+        let (_second, other) = two.requester().await;
+        assert_eq!(marked, other, "both are numbered alike");
+        let added = two.router.lock().await.pop().map(|router| Router {
+            number: 1,
+            ..router
+        });
+        // In front, so that an answer without a number goes to the first one's ROUTER.
+        one.router.lock().await.splice(0..0, added);
+
+        one.fill(&marked).await;
+        assert_eq!(marks(&one.stalled), slice::from_ref(&marked));
+        timeout(HUNG, async {
+            loop {
+                let message = Message::multipart([other.clone(), vec![0; 64 * 1024].into()]);
+                let began = Instant::now();
+                let taken = answer(one.router.lock().await, Some(1), "answer", message).await;
+                if taken.is_err() {
+                    assert!(began.elapsed() >= LIMIT, "refused without a wait");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the queue fills");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_requester_that_leaves_ends_the_wait_on_it() {
-        let responder = Responder::bound().await;
         // Far longer than the test waits: only the departure can end the wait in time.
-        let stalled = Stalled::waiting(HUNG * 4);
+        let responder = Responder::bound(HUNG * 4).await;
         let (peer, requester) = responder.requester().await;
         // A queue refused once can have room again a moment later, while the kernel still takes
         // what it holds. So answers are made until one does not finish when polled. That one
@@ -286,7 +324,7 @@ mod tests {
         let began = Instant::now();
         let waiting = loop {
             assert!(began.elapsed() < HUNG, "the queue never filled");
-            let mut answer = Box::pin(responder.answer(&stalled, &requester));
+            let mut answer = Box::pin(responder.answer(&requester));
             match poll!(&mut answer) {
                 Poll::Ready(taken) => assert!(taken.is_ok(), "nothing is refused"),
                 Poll::Pending => break answer,
@@ -297,6 +335,6 @@ mod tests {
         responder.left(&requester).await;
         let ended = timeout(HUNG, waiting).await.expect("the wait ends");
         assert!(ended.is_err(), "nobody is there to take the answer");
-        assert_eq!(marks(&stalled), Vec::<Bytes>::new());
+        assert_eq!(marks(&responder.stalled), Vec::<Bytes>::new());
     }
 }
