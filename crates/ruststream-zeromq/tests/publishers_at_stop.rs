@@ -990,6 +990,93 @@ async fn a_stopped_broker_sends_nothing_to_the_next_one_on_its_address() {
     }
 }
 
+/// Another process has taken the address of the closed subscription and reads there, more slowly
+/// than the publisher sends: what the publisher accepted for it is delivered by the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_delivers_to_a_reader_that_took_the_address_of_a_closed_own_subscription() {
+    const QUEUED: u64 = 40;
+    // Whether the publisher accepted a peer before the subscription took its endpoint over, and
+    // whether it is held at the stop.
+    for (accepted, keep) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("accepted a peer: {accepted}, publisher held: {keep}");
+        let at = address();
+        let connected = ZmqQueue::new(ZmqEndpoint::bind(at.clone()))
+            .connect()
+            .await
+            .expect("connects");
+        let publisher = ZmqQueuePublish.pair(&connected).await.expect("pairs");
+        let dialed = if accepted {
+            let reader = Reader::start(ZmqQueue::new(ZmqEndpoint::connect(at.clone())), "jobs");
+            warm_up(&publisher, "jobs", &reader).await;
+            Some(reader)
+        } else {
+            None
+        };
+        drop(connected.subscribe("jobs").await.expect("subscribes"));
+        // The socket notices that the connection has gone.
+        sleep(Duration::from_millis(300)).await;
+
+        let other = ZmqQueue::new(ZmqEndpoint::bind(at))
+            .read_ahead(nonzero!(1))
+            .connect()
+            .await
+            .expect("the address is free");
+        let mut other = other.subscribe("jobs").await.expect("subscribes");
+        {
+            let mut stream = std::pin::pin!(other.stream());
+            timeout(HUNG, async {
+                loop {
+                    publish(&publisher, "jobs", WARM, 16).await;
+                    if let Ok(first) = timeout(Duration::from_millis(50), stream.next()).await {
+                        first.expect("open").expect("a delivery");
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("the publisher dials the address again");
+        }
+        for n in 0..QUEUED {
+            publish(&publisher, "jobs", n, 1024 * 1024).await;
+        }
+        let held = keep.then_some(publisher);
+        let (_, mut got) = tokio::join!(stop_time(connected), async {
+            // Longer than a connection of the closed subscription is given to end.
+            sleep(Duration::from_secs(1)).await;
+            yielded(other).await
+        });
+        if let Some(dialed) = dialed {
+            got.extend(dialed.arrived(QUEUED - got.iter().filter(|n| **n != WARM).count() as u64));
+        }
+        got.remove(&WARM);
+        assert_eq!(got.len() as u64, QUEUED, "{case}");
+        drop(held);
+    }
+}
+
+/// The subscription goes with messages on their way to it, and the stop follows at once, as the
+/// runtime does it: their connection is no reader to wait for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_right_after_an_own_subscription_closed_waits_for_nobody() {
+    for keep in [true, false] {
+        let connected = ZmqQueue::new(ZmqEndpoint::bind(address()))
+            .read_ahead(nonzero!(1))
+            .connect()
+            .await
+            .expect("connects");
+        let own = connected.subscribe("jobs").await.expect("subscribes");
+        let publisher = connected.publisher();
+        for n in 0..40 {
+            publish(&publisher, "jobs", n, 1024 * 1024).await;
+        }
+        let held = keep.then_some(publisher);
+        drop(own);
+        let took = stop_time(connected).await;
+        assert!(took < AT_ONCE, "publisher held: {keep}: {took:?}");
+        drop(held);
+    }
+}
+
 /// What `subscriber` yields until nothing new has arrived for [`QUIET`].
 async fn yielded<S: Subscriber>(mut subscriber: S) -> BTreeSet<u64> {
     let mut stream = std::pin::pin!(subscriber.stream());
