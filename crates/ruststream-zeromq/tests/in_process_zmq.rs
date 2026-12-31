@@ -14,13 +14,15 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use ruststream::testing::{InProcess, TestableBroker};
 use ruststream::{
-    Broker, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Publisher, RequestReply,
-    Subscribe, Subscriber,
+    Broker, ConnectedBroker, FromFramework, HeaderMap, IncomingMessage, OutgoingMessage,
+    PublishPolicy, Publisher, RequestReply, Requester, Subscribe, Subscriber,
 };
+use ruststream_zeromq::rpc::prelude::Request;
 use ruststream_zeromq::{
     Connect, ConnectedZmqFanout, ConnectedZmqQueue, ConnectedZmqRpc, ZmqEndpoint, ZmqError,
     ZmqFanout, ZmqQueue, ZmqRpc,
 };
+use tokio::time::timeout;
 
 /// Long enough that a slow machine does not fail a delivery that is already queued.
 const WAIT: Duration = Duration::from_secs(1);
@@ -59,7 +61,7 @@ async fn bound_rpc() -> ConnectedZmqRpc {
 /// Takes the next delivery, or fails the test rather than hanging.
 async fn next<S: Subscriber>(subscriber: &mut S) -> S::Message {
     let mut stream = pin!(subscriber.stream());
-    let delivery = tokio::time::timeout(WAIT, stream.next())
+    let delivery = timeout(WAIT, stream.next())
         .await
         .expect("a delivery arrives")
         .expect("the stream is open");
@@ -76,10 +78,7 @@ async fn next_payload<S: Subscriber>(subscriber: &mut S) -> Vec<u8> {
 /// Fails if anything is waiting for this subscription.
 async fn expect_idle<S: Subscriber>(subscriber: &mut S, why: &str) {
     let mut stream = pin!(subscriber.stream());
-    assert!(
-        tokio::time::timeout(NOTHING, stream.next()).await.is_err(),
-        "{why}",
-    );
+    assert!(timeout(NOTHING, stream.next()).await.is_err(), "{why}");
 }
 
 /// A configuration `connect` refuses is refused in process too: the transition validates the
@@ -416,6 +415,58 @@ async fn an_answer_to_a_peer_that_is_gone_is_refused_as_on_the_socket() {
     socket.shutdown().await.expect("the exchange shuts down");
 }
 
+/// The words of a refusal of an answer that another responder subscription has to carry.
+const OTHER_SOCKET: &str = "the request came through another responder socket";
+
+/// A late answer of a closed subscription, and an address without a number, are refused in process
+/// as over sockets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_for_another_subscription_is_refused_in_process() {
+    let connected = bound_rpc().await;
+    let requester = Request::default()
+        .timeout(Duration::from_secs(10))
+        .pair(&connected)
+        .await
+        .expect("pairs");
+    let publisher = connected.publisher();
+
+    let mut first = connected.subscribe("greeter").await.expect("the responder");
+    let _pending = requester
+        .send_request(
+            OutgoingMessage::new("greeter", b"a"),
+            None,
+            None,
+            FromFramework::__VALUE,
+        )
+        .await
+        .expect("sent");
+    let request = timeout(Duration::from_secs(10), pin!(first.stream()).next())
+        .await
+        .expect("a request arrives")
+        .expect("the stream is open")
+        .expect("the request is ok");
+    let to = request.headers().reply_to().expect("addressed").to_owned();
+
+    let bare = to
+        .split_once('.')
+        .map_or_else(|| to.clone(), |(_, peer)| format!("zmq-reply:{peer}"));
+    let refused = publisher
+        .publish(OutgoingMessage::new(&bare, b"{}".as_slice()), None)
+        .await
+        .expect_err("no number")
+        .to_string();
+    assert!(refused.contains(OTHER_SOCKET), "{refused}");
+
+    drop(first);
+    let _second = connected.subscribe("greeter").await.expect("opens again");
+    let refused = publisher
+        .publish(OutgoingMessage::new(&to, b"{}".as_slice()), None)
+        .await
+        .expect_err("another subscription read the request")
+        .to_string();
+    assert!(refused.contains(OTHER_SOCKET), "{refused}");
+}
+
 /// A request a foreign peer sends arrives stamped with that peer, and an answer to the stamp is
 /// taken: the peer stays connected, as a DEALER that asked does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -484,7 +535,7 @@ async fn a_request_that_ended_before_a_responder_subscribed_never_reaches_it() {
         .expect_err("nobody answers yet");
     let dropped = publisher.request(OutgoingMessage::new("echo", b"dropped".as_slice()), WAIT);
     assert!(
-        tokio::time::timeout(NOTHING, dropped).await.is_err(),
+        timeout(NOTHING, dropped).await.is_err(),
         "the caller drops the request while it waits",
     );
 
@@ -636,7 +687,7 @@ async fn a_request_waiting_for_its_reply_ends_when_the_broker_shuts_down() {
     // The responder holds the request, so it is on the wire, and never answers it.
     let held = {
         let mut stream = pin!(responder.stream());
-        tokio::time::timeout(Duration::from_secs(10), stream.next())
+        timeout(Duration::from_secs(10), stream.next())
             .await
             .expect("the request arrives")
     };

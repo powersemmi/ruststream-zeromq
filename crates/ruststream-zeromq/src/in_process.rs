@@ -29,7 +29,7 @@ use ruststream::testing::{Coordinator, InProcess, TestableBroker};
 use ruststream::{OutgoingMessage, RawMessage};
 use tokio::sync::mpsc;
 
-use crate::common::Lifecycle;
+use crate::common::{Lifecycle, SendFailure, Unsent};
 use crate::endpoint::{Bind, Connect, EndpointRole, Side};
 #[cfg(any(feature = "json", feature = "cbor", feature = "msgpack"))]
 use crate::envelope::Framed;
@@ -108,6 +108,9 @@ struct State {
     turn: usize,
     log: HashMap<String, Vec<RawMessage>>,
     peers: HashMap<Bytes, Peer>,
+    /// The number of the responder subscription opened last, as a ROUTER's: what an answer to
+    /// an anonymous peer has to carry.
+    responder: Option<u64>,
 }
 
 /// One broker's in-process transport: its subscriptions, the peers its requests wait at, and a
@@ -267,27 +270,40 @@ impl Bus {
         reached
     }
 
+    /// Takes the number of the responder subscription answers go through from now on.
+    pub(crate) fn answer_through(&self, number: u64) {
+        self.state().responder = Some(number);
+    }
+
     /// Answers the peer whose identity leads `frames`, the way a ROUTER routes a reply: to a
     /// request of this service that is waiting, to a foreign peer that asked, and to nobody
     /// else.
     ///
     /// # Errors
     ///
-    /// Returns [`ZmqError::Send`] in the ROUTER's own words when no peer carries the identity.
+    /// Returns [`ZmqError::Send`] in the ROUTER's own words when no peer carries the identity,
+    /// and, with the frames, when `asked` is not the number of the responder subscription open
+    /// now.
     pub(crate) fn reply<Env: Envelope>(
         &self,
         envelope: &Env,
+        asked: Option<u64>,
         destination: &str,
         frames: WireMessage,
-    ) -> Result<(), ZmqError> {
+    ) -> Result<(), Unsent> {
+        let mut state = self.state();
+        if asked.is_some_and(|asked| state.responder != Some(asked)) {
+            return Err(SendFailure::OtherSocket(frames).into_unsent(destination));
+        }
         let mut frames = frames;
         let identity = frames.pop_front().unwrap_or_default();
         if frames.is_empty() {
-            return Err(ZmqError::Wire(
-                "a reply needs a frame behind the peer identity".into(),
-            ));
+            let short = "a reply needs a frame behind the peer identity".to_owned();
+            return Err(Unsent {
+                error: ZmqError::Wire(short),
+                frames: None,
+            });
         }
-        let mut state = self.state();
         let waiting = match state.peers.get(&identity) {
             Some(Peer::Waiting(inbox)) => Some(inbox.clone()),
             Some(Peer::Foreign) => {
@@ -296,10 +312,9 @@ impl Bus {
                 None
             }
             None => {
-                return Err(ZmqError::Send {
-                    name: destination.to_owned(),
-                    reason: "no route to peer".to_owned(),
-                });
+                return Err(
+                    SendFailure::Wire("no route to peer".to_owned()).into_unsent(destination)
+                );
             }
         };
         record(

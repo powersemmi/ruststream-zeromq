@@ -162,6 +162,8 @@ impl<Env: Envelope> Settle for ZmqMessage<Env> {
 pub struct ZmqRequest<Env: Envelope = Frames> {
     message: ZmqMessage<Env>,
     peer: Frame,
+    /// The number of the ROUTER that read the request.
+    router: u64,
 }
 
 impl<Env: Envelope> fmt::Debug for ZmqRequest<Env> {
@@ -174,9 +176,14 @@ impl<Env: Envelope> fmt::Debug for ZmqRequest<Env> {
 }
 
 impl<Env: Envelope> ZmqRequest<Env> {
-    /// The request in `message`, sent by the DEALER whose identity is `peer`.
-    pub(crate) const fn new(message: ZmqMessage<Env>, peer: Frame) -> Self {
-        Self { message, peer }
+    /// The request in `message`, sent by the DEALER whose identity is `peer` to the ROUTER
+    /// numbered `router`.
+    pub(crate) const fn new(message: ZmqMessage<Env>, peer: Frame, router: u64) -> Self {
+        Self {
+            message,
+            peer,
+            router,
+        }
     }
 
     /// Hands the harness's count of this delivery to the request itself.
@@ -185,6 +192,7 @@ impl<Env: Envelope> ZmqRequest<Env> {
         Self {
             message: self.message.counted(release),
             peer: self.peer,
+            router: self.router,
         }
     }
 
@@ -202,7 +210,10 @@ impl<Env: Envelope> IncomingMessage for ZmqRequest<Env> {
 
     fn headers(&self) -> &HeaderMap {
         self.message.headers_stamped(|headers| {
-            headers.insert(Str::from_static(REPLY_TO_HEADER), reply_address(&self.peer));
+            headers.insert(
+                Str::from_static(REPLY_TO_HEADER),
+                reply_address(&self.peer, self.router),
+            );
         })
     }
 }
@@ -276,12 +287,13 @@ mod tests {
                 Frame::from(&b"{}"[..]),
             )),
             Frame::from(peer.clone()),
+            7,
         );
         assert_eq!(request.payload(), b"{}");
         assert!(request.message.headers.get().is_none(), "parsed unread");
         assert_eq!(
             request.headers().get_str(REPLY_TO_HEADER),
-            Some(reply_address(&peer).as_str())
+            Some(reply_address(&peer, 7).as_str())
         );
         assert_eq!(request.headers().get_str("x-tenant"), Some("acme"));
     }

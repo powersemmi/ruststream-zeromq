@@ -30,7 +30,7 @@ export const envelope = {
   "requestName": ["名称"],
   "requestHeaders": ["消息头"],
   "requestPayload": ["载荷"],
-  "stamp": ["处理器看到的消息头", "reply-to: zmq-reply:<十六进制身份>"],
+  "stamp": ["处理器看到的消息头", "reply-to: zmq-reply:<编号>.<身份>"],
   "reply": "ROUTER 发出的回复",
   "replyIdentity": ["身份", "来自 reply-to"],
   "replyName": ["reply"],
@@ -59,10 +59,10 @@ ZMTP 是每个 ZeroMQ 套接字底下的协议。双方对端各自发送问候�
 
 <Diagram name="envelope" words={envelope} />
 
-应答方的 ROUTER 读到的请求，在三帧前面带着请求方的身份。本 crate 把这个身份变成 `reply-to` 消息头，即 `zmq-reply:` 后接十六进制的身份，处理器的回复就发往那里。[应答方](../../components/request-reply/responders.md)挂载 `ToRequester`，为每次投递指定这个目的地。
+应答方的 ROUTER 读到的请求，在三帧前面带着请求方的身份。本 crate 把这个身份变成 `reply-to` 消息头，处理器的回复就发往那里。自行命名连接的请求方，地址是 `zmq-reply:<身份>`。未命名的请求方由 ROUTER 从零开始编号，因此地址中还带有该 ROUTER 的一个随机数：`zmq-reply:<编号>.<身份>`；经由任何其他 ROUTER 发送回复都会返回错误。[应答方](../../components/request-reply/responders.md)挂载 `ToRequester`，为每次投递指定这个目的地。
 
 回程的帧依次是身份、字面名称 `reply`、消息头和载荷。ROUTER 把它们发给身份所指的连接，并去掉身份。
 
-请求通过它自己的 DEALER 发出，带着自己的随机身份，因此一个回答只能到达提出它的那个请求。请求带有 `correlation-id` 消息头，调用方设置了它就保留原值。带有相同 id 的回复完成这个请求。[身份帧](../../components/wire/identity.md)一页列出了这些消息头。
+请求通过它自己的 DEALER 发出，因此一个回答只能到达提出它的那个请求。请求带有 `correlation-id` 消息头，调用方设置了它就保留原值。带有相同 id 的回复完成这个请求。[身份帧](../../components/wire/identity.md)一页列出了这些消息头。
 
 协议是 [ZMTP 3.1](https://rfc.zeromq.org/spec/37/)，身份信封来自[请求-回复模式](https://rfc.zeromq.org/spec/28/)。

@@ -30,7 +30,7 @@ export const envelope = {
   "requestName": ["Name"],
   "requestHeaders": ["Headers"],
   "requestPayload": ["Payload"],
-  "stamp": ["The handler sees the header", "reply-to: zmq-reply:<identity in hex>"],
+  "stamp": ["The handler sees the header", "reply-to: zmq-reply:<number>.<identity>"],
   "reply": "The reply, as the ROUTER sends it",
   "replyIdentity": ["Identity", "from reply-to"],
   "replyName": ["reply"],
@@ -73,18 +73,20 @@ buffer.
 <Diagram name="envelope" words={envelope} />
 
 The responder's ROUTER reads a request with the requester's identity in front of the three
-frames. The crate turns that identity into the `reply-to` header, `zmq-reply:` followed by the
-identity in hexadecimal, and the handler's reply is addressed there. A
+frames. The crate turns that identity into the `reply-to` header, and the handler's reply is
+addressed there. A requester that named its connection is `zmq-reply:<identity>`. One that named
+none is numbered by the ROUTER from zero, so its address is `zmq-reply:<number>.<identity>`, with
+a random number of that ROUTER; an answer through any other ROUTER is an error. A
 [responder](../../components/request-reply/responders.md) mounts `ToRequester`, which names
 that destination per delivery.
 
 On the way back the frames are the identity, the literal name `reply`, the headers and the
 payload. The ROUTER sends them to the connection the identity names and takes the identity off.
 
-A request goes out on a DEALER of its own, with a random identity of its own, so an answer can
-reach only the request that asked. The request carries a `correlation-id` header, kept when the
-caller set one, and the reply that carries the same id resolves it. The
-[identity frame](../../components/wire/identity.md) page lists the headers.
+A request goes out on a DEALER of its own, so an answer can reach only the request that asked.
+The request carries a `correlation-id` header, kept when the caller set one, and the reply that
+carries the same id resolves it. The [identity frame](../../components/wire/identity.md) page
+lists the headers.
 
 The protocol is [ZMTP 3.1](https://rfc.zeromq.org/spec/37/), and the identity envelope is the
 [request-reply pattern](https://rfc.zeromq.org/spec/28/)'s.

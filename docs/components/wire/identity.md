@@ -15,6 +15,11 @@ A requester sends the usual [three frames](./index.md) of the default [envelope]
 The responder's ROUTER puts the DEALER's identity in front of them; ZeroMQ calls that frame the routing envelope.
 The responder reads the identity off and gives the request a `reply-to` header that addresses it.
 
+A DEALER that sets no identity, as this crate's requester does, gets one from the ROUTER, and every ROUTER counts from zero.
+Its address therefore carries a random number of that ROUTER too: `zmq-reply:<number>.<identity>`, both in hex.
+An answer through another ROUTER is refused with [`ZmqError::Send`](../broker/errors.md).
+A DEALER that names its connection is the same requester on every ROUTER, and its address is `zmq-reply:<identity>`.
+
 The answer goes back through the ROUTER as `[identity, "reply", headers, payload]`.
 The ROUTER takes the identity frame off to route it, so the DEALER reads three frames: the literal `reply`, the header lines with the request's `correlation-id`, and the payload.
 The requester matches the answer to its request by that id, because frame 0 is the same on every answer.
