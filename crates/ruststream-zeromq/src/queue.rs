@@ -69,7 +69,7 @@ pub mod prelude {
 }
 
 use std::fmt;
-use std::future::{Future, ready};
+use std::future::Future;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -91,8 +91,8 @@ use tokio::time::Instant;
 use crate::bindings::{self, SocketPair};
 use crate::common::{
     Attached, BATCH_MAX_WAIT, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, Outlet, OwnListener,
-    PEER_WINDOW, PublisherSlot, Sender, SharedLifecycle, Unsent, WireSubscriber, dials_the_sender,
-    returns_to_subscription, send,
+    PEER_WINDOW, PublisherSlot, Receiving, Sender, SharedLifecycle, Unsent, WireSubscriber,
+    dials_the_sender, returns_to_subscription, send,
 };
 use crate::endpoint::{Bind, Connect, Endpoint, EndpointRole, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frames, Opens, Pattern};
@@ -474,8 +474,13 @@ impl<Role, Env: Envelope> ConnectedZmqQueue<Role, Env> {
         let (socket, held) = self
             .lifecycle
             .on_runtime(async move {
-                let socket = lifecycle.socket(SocketType::Pull, read_ahead);
-                let held = lifecycle.attach_receiver(&socket, &subscription).await?;
+                let socket = Receiving::new(
+                    lifecycle.socket(SocketType::Pull, read_ahead),
+                    Some(lifecycle.closer()),
+                );
+                let held = lifecycle
+                    .attach_receiver(&socket, &subscription, async || {})
+                    .await?;
                 Ok((socket, held))
             })
             .await?;
@@ -497,9 +502,13 @@ impl<Role: EndpointRole, Env: Envelope> ConnectedBroker for ConnectedZmqQueue<Ro
     type Error = ZmqError;
     type Closed = ();
 
-    fn shutdown(self) -> impl Future<Output = Result<(), Self::Error>> {
+    /// Closes the connection, and returns once the sockets of the subscriptions already dropped
+    /// have let their addresses go, so the next broker binds them at once. A queue subscription
+    /// still open keeps its address until it is dropped. The wait is bounded.
+    async fn shutdown(self) -> Result<(), Self::Error> {
         self.lifecycle.close();
-        ready(Ok(()))
+        self.lifecycle.sockets_closed().await;
+        Ok(())
     }
 }
 
@@ -516,6 +525,8 @@ impl<Env: Envelope> Subscribe for ConnectedZmqQueue<Bind, Env> {
     /// necessarily the one that asked.
     type Copies = AddressedCopies;
 
+    /// Opens the subscription. Dropping it closes its socket, and the next one on the endpoint
+    /// binds as soon as that socket has let the address go.
     async fn subscribe(&self, name: &str) -> Result<Self::Subscriber, Self::Error> {
         self.open(name).await
     }
@@ -533,6 +544,7 @@ impl<Env: Envelope> Subscribe for ConnectedZmqQueue<Connect, Env> {
     /// subscription opens.
     type Copies = NamedCopies;
 
+    /// Opens the subscription. Dropping it closes its socket.
     async fn subscribe(&self, name: &str) -> Result<Self::Subscriber, Self::Error> {
         self.open(name).await
     }

@@ -30,7 +30,7 @@ This site holds the guides, one page per component and the architecture of the c
 - [connect](https://powersemmi.github.io/ruststream-zeromq/latest/components/broker/endpoint/connect/): `ZmqEndpoint::connect`, subscriptions that dial a sending peer, and brokers that only publish
 - [EndpointRole](https://powersemmi.github.io/ruststream-zeromq/latest/components/broker/endpoint/endpoint-role/): the side as a type, `ZmqQueue<Connect>` for a queue this process dials
 - [Startup](https://powersemmi.github.io/ruststream-zeromq/latest/components/broker/startup/): the endpoint check at connect, and a socket per subscription as it opens
-- [Shutdown](https://powersemmi.github.io/ruststream-zeromq/latest/components/broker/shutdown/): the connected form closed at once, and `ZmqError::NotConnected` for a publisher used afterwards
+- [Shutdown](https://powersemmi.github.io/ruststream-zeromq/latest/components/broker/shutdown/): the connected form closed once its sockets let their addresses go, and `ZmqError::NotConnected` for a publisher used afterwards
 - [Prelude](https://powersemmi.github.io/ruststream-zeromq/latest/components/broker/prelude/): each pattern's prelude with its policy as `Publish`, and `ruststream_zeromq::prelude` for several patterns
 - [Errors](https://powersemmi.github.io/ruststream-zeromq/latest/components/broker/errors/): `ZmqError`, the one error type of the crate
 - [Subscriptions](https://powersemmi.github.io/ruststream-zeromq/latest/components/subscriptions/): a name in `#[subscriber]`, which is frame 0 of every message

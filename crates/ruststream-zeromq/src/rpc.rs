@@ -121,8 +121,8 @@ use tokio::sync::OnceCell;
 #[cfg(feature = "asyncapi")]
 use crate::bindings::{self, SocketPair};
 use crate::common::{
-    DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, OTHER_SOCKET, Read, SharedLifecycle,
-    WireSubscriber,
+    Closer, DEFAULT_READ_AHEAD, DeliveryReceiver, Lifecycle, OTHER_SOCKET, Read, Receiving,
+    SharedLifecycle, WireSubscriber,
 };
 use crate::endpoint::{Endpoint, EndpointRole, ZmqEndpoint};
 use crate::envelope::{self, Envelope, Enveloped, Frame, Frames, Pattern};
@@ -341,11 +341,10 @@ pub(crate) struct Router {
     pub(crate) closed: Arc<AtomicU64>,
 }
 
-/// Lets go of the ROUTERs no answer may take any more: every closed one while a responder is open,
-/// and otherwise all but the one that closed last.
-///
-/// Letting go is dropping the last handle of the socket, which goes on delivering what it took.
-fn let_go_closed(routers: &mut Vec<Router>) {
+/// Closes the ROUTERs no answer may take any more: every closed one while a responder is open,
+/// and otherwise all but the one that closed last. The broker tracks each close before the caller
+/// lets the list go, so a shutdown finds a ROUTER in the list or waits for its close.
+fn let_go_closed(routers: &mut Vec<Router>, closer: &Closer) {
     // A subscription may close while this looks, so the marks are read until two reads agree: a
     // mark is written once, and a decision over a mix of two moments could let go of them all.
     let read = |routers: &[Router]| {
@@ -369,7 +368,18 @@ fn let_go_closed(routers: &mut Vec<Router>) {
         marks.iter().copied().max().unwrap_or_default()
     };
     let mut marks = marks.into_iter();
-    routers.retain(|_| marks.next().is_some_and(|at| at == 0 || at == kept));
+    let useless = |_: &mut Router| marks.next().is_some_and(|at| at != 0 && at != kept);
+    for router in routers.extract_if(.., useless) {
+        closer.close(router.socket);
+    }
+}
+
+/// Closes every ROUTER whose subscription has closed, the one kept for late answers included.
+fn close_closed(routers: &mut Vec<Router>, closer: &Closer) {
+    let gone = |router: &mut Router| router.closed.load(Ordering::Acquire) != 0;
+    for router in routers.extract_if(.., gone) {
+        closer.close(router.socket);
+    }
 }
 
 /// Held by a responder's subscription. Dropping it, when the subscription is dropped, marks its
@@ -377,6 +387,7 @@ fn let_go_closed(routers: &mut Vec<Router>) {
 struct Open {
     routers: Arc<Mutex<Vec<Router>>>,
     closed: Arc<AtomicU64>,
+    closer: Closer,
     /// The broker's runtime: a subscription may be dropped where there is none.
     runtime: Handle,
 }
@@ -386,10 +397,11 @@ impl Drop for Open {
         // From one, since zero says open.
         self.closed.store(next_sequence() + 1, Ordering::Release);
         let routers = Arc::clone(&self.routers);
+        let closer = self.closer.clone();
         // The answers hold this lock across an await, so a drop cannot take it. On a runtime
         // that has ended there is nothing left to deliver through.
         self.runtime
-            .spawn(async move { let_go_closed(&mut *routers.lock().await) });
+            .spawn(async move { let_go_closed(&mut *routers.lock().await, &closer) });
     }
 }
 
@@ -665,9 +677,27 @@ impl<Env: Envelope> ConnectedBroker for ConnectedZmqRpc<Env> {
     type Error = ZmqError;
     type Closed = ();
 
-    fn shutdown(self) -> impl Future<Output = Result<(), Self::Error>> {
-        self.shared.lifecycle.close();
-        ready(Ok(()))
+    /// Closes the connection and every responder ROUTER, whether or not its subscription is still
+    /// open, and returns once the addresses are free. Answers the ROUTERs took are delivered first.
+    /// Requesters that do not read them hold the call for five seconds at most in all, and what
+    /// they have not taken by then is lost. An answer still waiting for room is refused.
+    async fn shutdown(self) -> Result<(), Self::Error> {
+        let lifecycle = &self.shared.lifecycle;
+        lifecycle.close();
+        if let Some(route) = self.shared.router_tx.get() {
+            #[cfg(feature = "testing")]
+            let ReplyRoute::Router(routers) = route else {
+                return Ok(());
+            };
+            #[cfg(not(feature = "testing"))]
+            let ReplyRoute::Router(routers) = route;
+            // Each closes in a task of its own, so all of them share the one wait below.
+            for router in routers.lock().await.drain(..) {
+                lifecycle.close_socket(router.socket);
+            }
+        }
+        lifecycle.sockets_closed().await;
+        Ok(())
     }
 }
 
@@ -720,6 +750,20 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
     /// requester asks again once its time runs out.
     type Copies = NamedCopies;
 
+    /// Opens a responder. One at a time holds a bound endpoint; on a dialed one several are open
+    /// at once, each with a ROUTER of its own.
+    ///
+    /// A responder dropped beside an open one takes its ROUTER with it. The last one to close
+    /// keeps it, so handlers still running answer through it, until the next responder opens.
+    /// Either way the answers a ROUTER took are delivered within five seconds or lost, and a
+    /// later answer for one of its requests is refused. On a bound endpoint this call waits for
+    /// that close and only then binds; on a dialed one it does not wait.
+    ///
+    /// A request a peer hands to a closed ROUTER is lost, and its requester learns of it by its
+    /// timeout. On a dialed endpoint that is every request the peer gives the kept ROUTER in its
+    /// turn until the next responder opens. A closing ROUTER takes them while it still delivers
+    /// its answers, and a peer that has stopped reading goes on giving them to it until it reads
+    /// again, past those five seconds.
     async fn subscribe(&self, name: &str) -> Result<Self::Subscriber, Self::Error> {
         self.shared.lifecycle.ensure_open()?;
         #[cfg(feature = "testing")]
@@ -747,48 +791,65 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
             });
         }
         let lifecycle = Arc::clone(&self.shared.lifecycle);
+        let router_tx = Arc::clone(&self.shared.router_tx);
         let subscription = name.to_owned();
         let read_ahead = self.read_ahead;
-        let (socket, held) = self
+        let number = random_number();
+        let (socket, open, held) = self
             .shared
             .lifecycle
             .on_runtime(async move {
-                let socket = lifecycle.socket(SocketType::Router, read_ahead);
-                let held = lifecycle.attach_receiver(&socket, &subscription).await?;
-                Ok((socket, held))
+                let socket = Receiving::new(lifecycle.socket(SocketType::Router, read_ahead), None);
+                // Replies route through the ROUTER that read the request.
+                let route = router_tx
+                    .get_or_init(async || ReplyRoute::Router(Arc::default()))
+                    .await;
+                // A socket subscription never opens on a broker connected in process.
+                #[cfg(feature = "testing")]
+                let ReplyRoute::Router(routers) = route else {
+                    return Err(ZmqError::NotConnected);
+                };
+                #[cfg(not(feature = "testing"))]
+                let ReplyRoute::Router(routers) = route;
+                // On a bound endpoint the closed ROUTER that stayed for late answers goes before
+                // the bind. Every ROUTER here is closed by then: a dropped subscription gives up
+                // its socket, then the mark in its reader, and the endpoint last, so a free
+                // endpoint leaves no open one.
+                let closer = lifecycle.closer();
+                let release = async || close_closed(&mut *routers.lock().await, &closer);
+                let held = lifecycle
+                    .attach_receiver(&socket, &subscription, release)
+                    .await?;
+                // Under the lock a shutdown empties the list with, after it has marked the broker
+                // closed: either it finds this ROUTER, or this task finds the broker closed. The
+                // second happens to a subscribe whose caller gave up on it.
+                let mut list = routers.lock().await;
+                if lifecycle.ensure_open().is_err() {
+                    lifecycle.close_socket(Socket::clone(&socket));
+                    return Err(ZmqError::NotConnected);
+                }
+                // Made here and handed out with the socket, so a result nobody takes counts as
+                // closed.
+                let open = Open {
+                    routers: Arc::clone(routers),
+                    closed: Arc::default(),
+                    closer: closer.clone(),
+                    runtime: lifecycle.runtime().clone(),
+                };
+                list.push(Router {
+                    socket: Socket::clone(&socket),
+                    number,
+                    stalled: Arc::default(),
+                    closed: Arc::clone(&open.closed),
+                });
+                // On a dialed endpoint the closed ROUTER is still here. No address waits for its
+                // close, so neither does this call.
+                let_go_closed(&mut list, &closer);
+                drop(list);
+                // In the order a subscription drops them: the mark before the endpoint.
+                Ok((socket, open, held))
             })
             .await?;
-        // Replies route through the ROUTER that read the request. A responder that opens takes the
-        // place of those that have closed, inside the lock a reply takes anyway.
-        let route = self
-            .shared
-            .router_tx
-            .get_or_init(async || ReplyRoute::Router(Arc::default()))
-            .await;
-        let number = random_number();
-        // A socket subscription never opens on a broker connected in process.
-        #[cfg(feature = "testing")]
-        let ReplyRoute::Router(routers) = route else {
-            return Err(ZmqError::NotConnected);
-        };
-        #[cfg(not(feature = "testing"))]
-        let ReplyRoute::Router(routers) = route;
-        let open = Open {
-            routers: Arc::clone(routers),
-            closed: Arc::default(),
-            runtime: self.shared.lifecycle.runtime().clone(),
-        };
-        {
-            let mut routers = routers.lock().await;
-            routers.push(Router {
-                socket: socket.clone(),
-                number,
-                stalled: Arc::default(),
-                closed: Arc::clone(&open.closed),
-            });
-            let_go_closed(&mut routers);
-            drop(routers);
-        }
         Ok(ZmqRpcSubscriber {
             name: name.to_owned(),
             inner: WireSubscriber {
