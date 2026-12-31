@@ -8,6 +8,7 @@ mod asyncapi;
 mod back_pressure;
 mod binding_publisher;
 mod both_modes_zmq;
+mod broken_connection;
 mod cancel_safety;
 mod conformance_zmq;
 mod connect_runtime;
