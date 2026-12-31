@@ -136,11 +136,23 @@ pub(crate) struct Registration {
 
 impl Registration {
     /// Takes the subscription off the transport: a message sent later does not reach it.
+    ///
+    /// A responder that goes while another is open takes its ROUTER with it, so its late answer is
+    /// refused. The last one to go leaves its ROUTER for late answers.
     pub(crate) fn give_up(&self) {
-        self.bus
-            .state()
-            .subscriptions
-            .retain(|sub| sub.id != self.id);
+        let mut state = self.bus.state();
+        let State {
+            subscriptions,
+            responders,
+            ..
+        } = &mut *state;
+        subscriptions.retain(|sub| sub.id != self.id);
+        if responders.iter().any(|(id, _)| *id == self.id) {
+            let open = |id: u64| subscriptions.iter().any(|sub| sub.id == id);
+            let another = responders.iter().any(|&(id, _)| open(id));
+            responders.retain(|&(id, _)| if another { open(id) } else { id == self.id });
+        }
+        drop(state);
     }
 }
 

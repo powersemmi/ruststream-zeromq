@@ -489,6 +489,43 @@ async fn responders_that_dial_one_peer_each_answer_it_in_process() {
     }
 }
 
+/// As over sockets: a responder that closes beside an open one takes no more requests and no late
+/// answer, and the last one answers late until another opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_responder_that_dialed_answers_late_only_as_the_last_one() {
+    let connected = ZmqRpc::new(ZmqEndpoint::connect("tcp://127.0.0.1:5557"))
+        .connect_in_process()
+        .await
+        .expect("connects in process");
+    let mut first = connected.subscribe("first").await.expect("subscribes");
+    let mut second = connected.subscribe("second").await.expect("subscribes");
+    let ask = || connected.inject(OutgoingMessage::new("ask", b"{}".as_slice()));
+    let address = |request: &ruststream_zeromq::ZmqRequest| {
+        request.headers().reply_to().expect("addressed").to_owned()
+    };
+    ask();
+    let to_first = address(&next(&mut first).await);
+    drop(first);
+
+    let publisher = connected.publisher();
+    let refused = publish_to(&publisher, &to_first).await;
+    assert!(refused.contains("another responder socket"), "{refused}");
+
+    // Every request reaches the one that is open.
+    let mut asked = Vec::new();
+    for _ in 0..10 {
+        ask();
+        asked.push(address(&next(&mut second).await));
+    }
+    assert_eq!(publish_to(&publisher, &asked[0]).await, "sent");
+    drop(second);
+    assert_eq!(publish_to(&publisher, &asked[1]).await, "sent");
+
+    let _third = connected.subscribe("third").await.expect("opens");
+    let refused = publish_to(&publisher, &asked[2]).await;
+    assert!(refused.contains("another responder socket"), "{refused}");
+}
+
 /// What publishing `b"{}"` to `address` does: the refusal, with the message checked to have come
 /// back, or a word for what happened instead.
 async fn publish_to(publisher: &ZmqRpcPublisher, address: &str) -> String {
