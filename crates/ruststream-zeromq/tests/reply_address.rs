@@ -259,3 +259,40 @@ async fn a_named_requester_gets_the_late_answer() {
 async fn a_name_shaped_like_a_numbered_address_is_still_a_name() {
     a_named_requester_keeps_its_answer(b"0123456789abcdef.000000000000000000").await;
 }
+
+/// Two responders of one broker dial the same DEALER, which hands them its requests in turn. Each
+/// answer goes through the ROUTER that read its request, also once that responder has closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responders_that_dial_one_peer_each_answer_it() {
+    let dealer = Zmq::current().socket(SocketType::Dealer, Options::default());
+    let address = dealer.bind("tcp://127.0.0.1:0").await.expect("binds");
+    let connected = ZmqRpc::new(ZmqEndpoint::connect(address.to_string()))
+        .envelope(NoOp)
+        .connect()
+        .await
+        .expect("connects");
+    let mut first = connected.subscribe("first").await.expect("subscribes");
+    let mut second = connected.subscribe("second").await.expect("subscribes");
+    dealer
+        .wait_connected(2, GUARD)
+        .await
+        .expect("both have dialed");
+    for _ in 0..2 {
+        dealer.send(Message::from("ask")).await.expect("sent");
+    }
+    let to_first = next(&mut first).await;
+    let to_second = next(&mut second).await;
+    drop(first);
+
+    let publisher = connected.publisher();
+    for (request, body) in [(&to_first, b"from first"), (&to_second, b"from other")] {
+        answer(&publisher, request, &reply_to(request), body)
+            .await
+            .expect("the answer leaves");
+        let got = timeout(GUARD, dealer.recv())
+            .await
+            .expect("an answer arrives")
+            .expect("receives");
+        assert_eq!(got.part_slice(0), Some(&body[..]));
+    }
+}
