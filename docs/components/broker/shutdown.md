@@ -1,7 +1,7 @@
 ---
 sidebar_position: 6
 title: Shutdown
-description: "shutdown closes the connected form at once; a publisher handed out earlier reports ZmqError::NotConnected and never sends."
+description: "shutdown closes the connected form and frees its addresses; a publisher handed out earlier reports ZmqError::NotConnected and never sends."
 ---
 
 import Tabs from '@theme/Tabs';
@@ -9,9 +9,12 @@ import TabItem from '@theme/TabItem';
 
 # Shutdown
 
-`shutdown` closes the connected form at once; a publisher handed out earlier reports [`ZmqError::NotConnected`](./errors.md) and never sends.
+`shutdown` closes the connected form; a publisher handed out earlier reports [`ZmqError::NotConnected`](./errors.md) and never sends.
 
-The broker's shutdown returns at once.
+The broker's shutdown returns once the sockets of its subscriptions have let their addresses go, so the next broker binds them at once.
+A queue or a fan-out subscription still open at that moment keeps its address until it is dropped.
+Every [responder](../request-reply/responders.md)'s socket is closed by the shutdown itself, which first delivers the answers it took.
+Requesters that do not read them hold the shutdown for five seconds at most in all, and what they have not taken by then is lost.
 A message a publish handed to a socket is the socket's to deliver: a socket that is closed or dropped keeps sending what it accepted to a peer that takes it, for as long as the process runs, as a libzmq socket lingers.
 The DEALER of a [request](../request-reply/index.md) closes with its request, and what is not on the wire yet goes with it.
 The broker's shutdown ends a waiting request at once.
@@ -22,7 +25,7 @@ A request holds it until the response comes or its time runs out.
 On the bind side a queue's publish [gives up](../publishing/index.md) five seconds after its last peer has left, and a fan-out's completes when its last subscriber leaves; a connected peer that does not read holds either one.
 On the side that dials it waits until the peer takes the message.
 [`shutdown_timeout`](api:ruststream::runtime::RustStream::shutdown_timeout) bounds the stop in every case.
-Then it shuts each broker down, and a subscription's socket closes as the runtime drops it.
+Then it shuts each broker down.
 On a queue or a fan-out the service binds itself, a stop waits for the delay of a [`retry_after`](../settlement/retries.md), and the copy is then lost with a warning in the log.
 A service that must keep such a copy uses a broker that stores messages.
 

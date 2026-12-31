@@ -100,6 +100,7 @@ It lets the handlers in flight finish first, so a handler that waits in a publis
 A publisher handed out earlier then fails with [`ZmqError::NotConnected`](../components/broker/shutdown.md) instead of sending into nothing.
 A socket that is closed still delivers what it accepted, except the socket of a [request](../components/request-reply/index.md), which drops what is not on the wire yet.
 A request that waits outside a handler ends as its broker shuts down.
+The broker's shutdown returns once the closing sockets have let their addresses go; a requester that does not read its answers holds it for five seconds at most.
 Every publish is safe to cancel ([Cancellation](../components/publishing/cancellation.md)); a request is bounded by its timeout.
 
 ## Testing the configuration

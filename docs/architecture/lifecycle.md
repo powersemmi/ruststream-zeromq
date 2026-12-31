@@ -18,9 +18,9 @@ export const words = {
   "check": ["Address checked:", "tcp:// or ipc://"],
   "subscriptions": ["Each subscription", "binds or dials", "a socket of its own"],
   "publishers": ["Publishers attach:", "bind side at startup,", "dial side on first publish"],
-  "flag": ["Marked closed,", "nothing to flush"],
+  "flag": ["Marked closed"],
   "afterShutdown": ["A publisher that outlives the connection answers", "ZmqError::NotConnected, never a silent success"],
-  "dropped": ["A dropped subscription closes its socket", "and frees the endpoint it bound"],
+  "dropped": ["A dropped subscription closes its socket;", "a responder's stays for its answers"],
   "connect": "connect(self)",
   "shutdown": "shutdown(self)"
 };
@@ -51,12 +51,13 @@ A service that only consumes attaches no publisher socket. A publisher on the bi
 its own at startup, one that dials on its first publish, and a send before the peer is up is
 queued to it and delivered when it appears.
 
-[Shutdown](../components/broker/shutdown.md) marks the connection closed and returns. Nothing is
-buffered in this crate, so nothing is flushed, and the closed form carries no report. A publisher
-handed out earlier answers [`ZmqError::NotConnected`](../components/broker/errors.md) from then
-on.
+[Shutdown](../components/broker/shutdown.md) marks the connection closed, closes every responder's
+socket and returns once the closing sockets have let their addresses go. The closed form carries no
+report. A publisher handed out earlier answers
+[`ZmqError::NotConnected`](../components/broker/errors.md) from then on.
 
-A subscription stops when the runtime drops it. Dropping it closes the socket it reads. A subscription that bound its
-endpoint frees it at that moment, so a new one can bind the same address. The last responder of a
-broker to close keeps its socket for the answers of handlers still running, until another responder
-opens.
+A subscription stops when the runtime drops it. Dropping a queue or a fan-out subscription closes
+the socket it reads, and the next subscription on a bound endpoint binds once that socket has let
+the address go. A responder that closes while another responder of the broker is open has its socket
+closed with it. The last one to close keeps its socket for the answers of handlers still running,
+until the next responder opens or the broker shuts down.

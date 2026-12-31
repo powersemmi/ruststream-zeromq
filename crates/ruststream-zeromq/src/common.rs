@@ -4,6 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::mem;
 use std::num::NonZeroUsize;
+use std::ops::Deref;
 use std::panic;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, Weak};
@@ -17,6 +18,7 @@ use ruststream::{Settle, Subscriber, nonzero};
 use tokio::runtime::Handle;
 use tokio::sync::{OnceCell, watch};
 use tokio::time::{Instant, timeout, timeout_at};
+use tokio_util::task::TaskTracker;
 
 use crate::dial::{self, Dialing};
 use crate::endpoint::{Endpoint, Side};
@@ -39,6 +41,85 @@ pub(crate) const BATCH_MAX_WAIT: Duration = Duration::from_millis(20);
 /// How many deliveries a subscription reads off each peer ahead of the handler, unless its broker
 /// names another bound: the receive high-water mark `ZeroMQ` itself gives a socket.
 pub(crate) const DEFAULT_READ_AHEAD: NonZeroUsize = nonzero!(1000_usize);
+
+/// How long a socket this crate closes keeps delivering what it accepted: what an answer is given
+/// to find room in a requester's queue. Loopback and local networks empty their queues in far less,
+/// and a peer that does not read holds a reopening or a stop no longer than this.
+pub(crate) const CLOSE_LINGER: Duration = PEER_WINDOW;
+
+/// The longest a closing socket is waited for: the linger, and then the client stops the tasks of
+/// its peers.
+const CLOSE_WAIT: Duration = CLOSE_LINGER.saturating_add(Duration::from_secs(1));
+
+/// Closes sockets on the broker's runtime, tracked until each has let its address go.
+///
+/// One task per closed socket. It outlives whoever asked for the close, and may be asked from a
+/// thread without a runtime, as a subscription may be dropped anywhere.
+#[derive(Debug, Clone)]
+pub(crate) struct Closer {
+    tracked: TaskTracker,
+    runtime: Handle,
+    /// The configured endpoint, for the log.
+    endpoint: Arc<str>,
+}
+
+impl Closer {
+    pub(crate) fn close(&self, socket: Socket) {
+        let endpoint = Arc::clone(&self.endpoint);
+        self.tracked.spawn_on(
+            async move {
+                let started = Instant::now();
+                if let Err(err) = socket.close_with_linger(Some(CLOSE_LINGER)).await {
+                    tracing::warn!(%endpoint, error = %err, "a socket did not close cleanly");
+                }
+                // The client answers a close that ran out of its linger as it answers one that
+                // delivered everything. It ends early once there is nothing left to deliver, so
+                // the time tells the two apart.
+                if started.elapsed() >= CLOSE_LINGER {
+                    tracing::warn!(
+                        %endpoint,
+                        "a socket was closed at its time limit: what its peers had not taken by \
+                         then is lost"
+                    );
+                }
+            },
+            &self.runtime,
+        );
+    }
+}
+
+/// A subscription's socket, closed when the subscription is dropped if it has a [`Closer`]. A
+/// responder's ROUTER has none: its answers still go through it.
+///
+/// The socket is not cloned while the subscription is open: the client serializes the receives of a
+/// socket that has a second handle.
+#[derive(Debug)]
+pub(crate) struct Receiving {
+    socket: Socket,
+    closer: Option<Closer>,
+}
+
+impl Receiving {
+    pub(crate) const fn new(socket: Socket, closer: Option<Closer>) -> Self {
+        Self { socket, closer }
+    }
+}
+
+impl Deref for Receiving {
+    type Target = Socket;
+
+    fn deref(&self) -> &Socket {
+        &self.socket
+    }
+}
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        if let Some(closer) = &self.closer {
+            closer.close(self.socket.clone());
+        }
+    }
+}
 
 /// A socket of `kind` on the broker's context, with the options every socket of this crate takes:
 /// a receive queue of `read_ahead` messages per peer, a PUB that waits for a slow subscriber
@@ -109,6 +190,9 @@ pub(crate) struct Lifecycle {
     state: AtomicU8,
     /// Set by a shutdown, for whoever is waiting for a peer's name to be found.
     closing: watch::Sender<bool>,
+    /// The sockets being closed. Closed from the start, so that waiting on it ends once it is
+    /// empty.
+    closing_sockets: TaskTracker,
     /// The client's context on the runtime the broker connected on, which every socket of this
     /// broker is made in.
     context: Context,
@@ -152,6 +236,8 @@ impl SendTarget<'_> {
 
 impl Lifecycle {
     pub(crate) fn new(endpoint: Endpoint) -> Self {
+        let closing_sockets = TaskTracker::new();
+        closing_sockets.close();
         Self {
             endpoint,
             #[cfg(feature = "testing")]
@@ -162,6 +248,7 @@ impl Lifecycle {
             dialer: OnceCell::new(),
             state: AtomicU8::new(0),
             closing: watch::Sender::new(false),
+            closing_sockets,
             // Built inside `connect`, which the runtime the broker connects on polls.
             context: Context::current(),
             runtime: Handle::current(),
@@ -248,6 +335,34 @@ impl Lifecycle {
         self.closing.send_replace(true);
     }
 
+    /// What closes a socket of this broker and has it waited for.
+    pub(crate) fn closer(&self) -> Closer {
+        Closer {
+            tracked: self.closing_sockets.clone(),
+            runtime: self.runtime.clone(),
+            endpoint: Arc::from(self.endpoint.address()),
+        }
+    }
+
+    /// Closes `socket`, delivering what it accepted for [`CLOSE_LINGER`] at most.
+    pub(crate) fn close_socket(&self, socket: Socket) {
+        self.closer().close(socket);
+    }
+
+    /// Waits until the sockets being closed have let their addresses go, [`CLOSE_WAIT`] at most.
+    pub(crate) async fn sockets_closed(&self) {
+        if !self.closing_sockets.is_empty()
+            && timeout(CLOSE_WAIT, self.closing_sockets.wait())
+                .await
+                .is_err()
+        {
+            tracing::warn!(
+                endpoint = %self.endpoint.address(),
+                "a closing socket has not let its address go in time"
+            );
+        }
+    }
+
     /// Turns true when the broker shuts down.
     pub(crate) fn closing(&self) -> watch::Receiver<bool> {
         self.closing.subscribe()
@@ -263,14 +378,18 @@ impl Lifecycle {
     ///
     /// A dialing subscription opens whether or not the name is known. It waits for the first
     /// lookup for [`PEER_WINDOW`] at most, and fails only on an endpoint that is wrong in itself.
+    ///
+    /// A bound endpoint is taken only once nothing holds it: `release` then gives up what an
+    /// earlier subscription left listening there, and every closing socket is waited for.
     pub(crate) async fn attach_receiver(
         self: &Arc<Self>,
         socket: &Socket,
         subscription: &str,
+        release: impl AsyncFnOnce() + Send,
     ) -> Result<Held, ZmqError> {
         match self.endpoint.side() {
             Side::Bind => self
-                .hold_listener(subscription, async || {
+                .hold_listener(subscription, release, async || {
                     socket
                         .bind(self.endpoint.address())
                         .await
@@ -307,9 +426,11 @@ impl Lifecycle {
     ) -> Result<Held, ZmqError> {
         match self.endpoint.side() {
             Side::Bind => self
-                .hold_listener(subscription, async || {
-                    Ok(self.endpoint.address().to_owned())
-                })
+                .hold_listener(
+                    subscription,
+                    async || {},
+                    async || Ok(self.endpoint.address().to_owned()),
+                )
                 .await
                 .map(Held::endpoint),
             Side::Connect => {
@@ -324,6 +445,7 @@ impl Lifecycle {
     async fn hold_listener<Bind, Bound>(
         self: &Arc<Self>,
         subscription: &str,
+        release: impl AsyncFnOnce(),
         bind: Bind,
     ) -> Result<BoundSlot, ZmqError>
     where
@@ -338,6 +460,8 @@ impl Lifecycle {
         if let Some(held) = self.listener() {
             return Err(endpoint_taken(subscription, &held.subscription));
         }
+        release().await;
+        self.sockets_closed().await;
         // A publisher that attached while the endpoint was free listens on it itself: on a fixed
         // port the bind below would find the address taken, and on port zero the publisher would
         // keep sending to its own listener, which nothing reads.
@@ -968,15 +1092,15 @@ pub(crate) trait Read: Send + Sync + 'static {
 ///
 /// Over sockets it is the subscription's socket, which its stream reads directly: the client
 /// holds the received messages in a queue per peer, `read_ahead` deep, so a handler that falls
-/// behind stops the reading of that peer and the peer's send waits. Dropping the subscription
-/// drops the socket, which closes it. In process it is the subscription's place on the
-/// transport, which dropping gives up.
+/// behind stops the reading of that peer and the peer's send waits. Dropping a queue or a fan-out
+/// subscription closes the socket, tracked by the broker; a responder's stays for its answers. In
+/// process it is the subscription's place on the transport, which dropping gives up.
 ///
 /// The endpoint a bound subscription took is held beside it, and is free once the subscription is
 /// dropped.
 pub(crate) enum DeliveryReceiver<Reader: Read> {
     Socket {
-        socket: Socket,
+        socket: Receiving,
         reader: Reader,
         _held: Held,
     },

@@ -43,6 +43,7 @@ serde_json = { version = "1.0.113", features = ["raw_value"], optional = true }
 base64 = { version = "0.23.1", optional = true }
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

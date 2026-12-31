@@ -26,6 +26,7 @@ mod peer_restart;
 mod publish_handover;
 mod publisher_before_subscription;
 mod redelivery;
+mod reopen;
 mod reply_address;
 mod reply_destinations;
 mod requester;
