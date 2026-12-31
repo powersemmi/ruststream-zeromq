@@ -1,5 +1,6 @@
 //! A responder that dials its requester, when the connection ends and another follows it.
 
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
@@ -211,4 +212,45 @@ async fn a_slow_handshake_is_finished_by_the_dial_that_began_it() {
         // The connection breaks, and the requester stays.
         passing.abort();
     }
+}
+
+/// A requester sends more than the responder reads ahead and leaves, and the handler works through
+/// it for longer than the watch goes between two looks: the redial drops none of those requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redial_keeps_the_requests_of_a_requester_that_has_gone() {
+    const REQUESTS: usize = 500;
+    let address = address();
+    let first = requester(&address).await;
+    let connected = ZmqRpc::new(ZmqEndpoint::connect(address.as_str()))
+        .read_ahead(NonZeroUsize::new(8).expect("not zero"))
+        .connect()
+        .await
+        .expect("connects");
+    let mut requests = connected.subscribe("greeter").await.expect("subscribes");
+    for _ in 0..REQUESTS {
+        let request = Message::multipart(["greeter", "correlation-id: ask-1", "{}"]);
+        timeout(HUNG, first.send(request))
+            .await
+            .expect("the responder dials")
+            .expect("sends");
+    }
+    release(first).await;
+
+    let mut handled = 0;
+    {
+        let mut stream = pin!(requests.stream());
+        while handled < REQUESTS
+            && let Ok(Some(request)) = timeout(Duration::from_secs(3), stream.next()).await
+        {
+            request.expect("a request");
+            handled += 1;
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert_eq!(handled, REQUESTS, "requests were lost");
+
+    let second = requester(&address).await;
+    let to = asked(&second, &mut requests).await;
+    assert_eq!(answered(&connected, &to, b"served").await, None);
+    assert_eq!(got(&second).await, b"served");
 }
