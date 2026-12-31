@@ -222,6 +222,11 @@ impl Lifecycle {
         }
     }
 
+    /// The runtime the broker connected on, for what has to outlive its caller.
+    pub(crate) const fn runtime(&self) -> &Handle {
+        &self.runtime
+    }
+
     /// A socket of `kind` on this broker's context, reading `read_ahead` messages ahead per peer.
     pub(crate) fn socket(&self, kind: SocketType, read_ahead: NonZeroUsize) -> Socket {
         socket(&self.context, kind, read_ahead)

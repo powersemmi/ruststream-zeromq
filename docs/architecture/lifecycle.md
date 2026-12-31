@@ -57,4 +57,6 @@ handed out earlier answers [`ZmqError::NotConnected`](../components/broker/error
 on.
 
 A subscription stops when the runtime drops it. Dropping it closes the socket it reads. A subscription that bound its
-endpoint frees it at that moment, so a new one can bind the same address.
+endpoint frees it at that moment, so a new one can bind the same address. The last responder of a
+broker to close keeps its socket for the answers of handlers still running, until another responder
+opens.
