@@ -164,13 +164,31 @@ pub(crate) fn reply_address(identity: &[u8], router: u64) -> String {
     address
 }
 
-/// The ROUTER number an address carries, if it carries one, and the identity it addresses.
+/// The ROUTER number an address carries, if it carries one, and the identity it addresses. `None`
+/// for anything else: an address is data from outside, such as a `reply-to` read from a queue.
 fn parse_reply_address(address: &str) -> Option<(Option<u64>, Vec<u8>)> {
     let (router, identity) = match address.split_once('.') {
-        Some((router, identity)) => (Some(u64::from_str_radix(router, 16).ok()?), identity),
+        Some((router, identity)) => (Some(parse_number(router)?), identity),
         None => (None, address),
     };
     Some((router, hex_decode(identity)?))
+}
+
+/// The number of sixteen hexadecimal digits in `text`.
+fn parse_number(text: &str) -> Option<u64> {
+    if text.len() != 16 {
+        return None;
+    }
+    text.bytes().try_fold(0, |number, byte| {
+        Some(number << 4 | u64::from(hex_digit(byte)?))
+    })
+}
+
+/// The value of a hexadecimal digit, in either case.
+fn hex_digit(byte: u8) -> Option<u8> {
+    char::from(byte)
+        .to_digit(16)
+        .and_then(|value| u8::try_from(value).ok())
 }
 
 /// A number no earlier call is likely to have answered, from the keys the standard library seeds
@@ -192,14 +210,17 @@ fn hex_encode(out: &mut String, bytes: &[u8]) {
     }
 }
 
+/// The bytes of a non-empty run of hexadecimal pairs.
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    let digits = text.as_bytes();
+    if digits.is_empty() || !digits.len().is_multiple_of(2) {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
-        .collect()
+    let mut bytes = Vec::with_capacity(digits.len() / 2);
+    for &[high, low] in digits.as_chunks::<2>().0 {
+        bytes.push(hex_digit(high)? << 4 | hex_digit(low)?);
+    }
+    Some(bytes)
 }
 
 /// The DEALER/ROUTER request-reply pattern.
