@@ -16,6 +16,7 @@ use omq_tokio::{Error, Message, Socket, TrySendError};
 use tokio::time::timeout;
 
 use crate::common::{PEER_WINDOW, SendFailure, Unsent};
+use crate::dial::Departed;
 use crate::rpc::Router;
 
 /// The requesters of one ROUTER marked as not reading.
@@ -96,7 +97,7 @@ impl Stalled {
 
 /// Hands `message`, an answer behind its requester's identity, to the ROUTER numbered `asked`, or
 /// to the one opened last when the address carries no number. An answer whose number is that of no
-/// ROUTER in `guard` is refused.
+/// ROUTER in `guard` is refused, and so is one whose requester has gone.
 ///
 /// A queue with room takes it at once. A full one is waited on for the limit, outside the lock,
 /// unless its requester is marked already.
@@ -118,11 +119,17 @@ pub(crate) async fn answer(
         guard.iter().find(|router| router.number == asked)
     });
     let Some(Router {
-        socket, stalled, ..
+        socket,
+        stalled,
+        departed,
+        ..
     }) = router
     else {
         return Err(SendFailure::OtherSocket(message).into_unsent(name));
     };
+    if departed.as_ref().is_some_and(Departed::is_gone) {
+        return Err(SendFailure::Gone(message).into_unsent(name));
+    }
     let marked = (stalled.marked.load(Ordering::Relaxed) != 0).then(|| identity(&message));
     let failure = match socket.try_send(message) {
         Ok(()) => {
@@ -190,6 +197,7 @@ mod tests {
                     number: 0,
                     stalled: Arc::clone(&stalled),
                     closed: Arc::default(),
+                    departed: None,
                 }]),
                 stalled,
                 address,

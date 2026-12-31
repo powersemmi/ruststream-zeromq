@@ -214,11 +214,58 @@ async fn a_slow_handshake_is_finished_by_the_dial_that_began_it() {
     }
 }
 
-/// A requester sends more than the responder reads ahead and leaves, and the handler works through
-/// it for longer than the watch goes between two looks: the redial drops none of those requests.
+/// Sends `count` requests to a responder that reads eight ahead, and leaves.
+async fn asked_and_left(address: &str, count: usize) -> (ConnectedZmqRpc, ZmqRpcSubscriber) {
+    let first = requester(address).await;
+    let connected = ZmqRpc::new(ZmqEndpoint::connect(address))
+        .read_ahead(NonZeroUsize::new(8).expect("not zero"))
+        .connect()
+        .await
+        .expect("connects");
+    let requests = connected.subscribe("greeter").await.expect("subscribes");
+    for _ in 0..count {
+        let request = Message::multipart(["greeter", "correlation-id: ask-1", "{}"]);
+        timeout(HUNG, first.send(request))
+            .await
+            .expect("the responder dials")
+            .expect("sends");
+    }
+    release(first).await;
+    (connected, requests)
+}
+
+/// Requests of a requester that has gone still wait to be read, with the subscription open and
+/// after it has closed: an answer to one is refused all the same, and not taken and dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_redial_keeps_the_requests_of_a_requester_that_has_gone() {
-    const REQUESTS: usize = 500;
+async fn an_answer_is_refused_while_requests_of_the_requester_that_has_gone_wait() {
+    let address = address();
+    let (connected, mut requests) = asked_and_left(&address, 500).await;
+    let request = timeout(HUNG, pin!(requests.stream()).next())
+        .await
+        .expect("the request arrives")
+        .expect("the stream is open")
+        .expect("a request");
+    let to = request.headers().reply_to().expect("an address").to_owned();
+
+    // The end of the connection is noticed a moment after the requester has closed it.
+    timeout(HUNG, async {
+        while answered(&connected, &to, b"for nobody").await.is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("answers for a requester that has gone are accepted");
+    let refused = answered(&connected, &to, b"for nobody").await;
+    assert!(refused.is_some_and(|why| why.contains("no route to peer")));
+
+    drop(requests);
+    let refused = answered(&connected, &to, b"for nobody").await;
+    assert!(refused.is_some(), "accepted after the subscription closed");
+}
+
+/// The subscription closes first and the requester leaves after it, with requests nobody reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_answer_is_refused_once_the_requester_has_gone() {
     let address = address();
     let first = requester(&address).await;
     let connected = ZmqRpc::new(ZmqEndpoint::connect(address.as_str()))
@@ -227,14 +274,34 @@ async fn a_redial_keeps_the_requests_of_a_requester_that_has_gone() {
         .await
         .expect("connects");
     let mut requests = connected.subscribe("greeter").await.expect("subscribes");
-    for _ in 0..REQUESTS {
-        let request = Message::multipart(["greeter", "correlation-id: ask-1", "{}"]);
+    let to = asked(&first, &mut requests).await;
+    drop(requests);
+    assert_eq!(answered(&connected, &to, b"late").await, None);
+    assert_eq!(got(&first).await, b"late");
+    for _ in 0..500 {
+        let request = Message::multipart(["greeter", "correlation-id: ask-2", "{}"]);
         timeout(HUNG, first.send(request))
             .await
-            .expect("the responder dials")
+            .expect("room")
             .expect("sends");
     }
     release(first).await;
+    timeout(HUNG, async {
+        while answered(&connected, &to, b"for nobody").await.is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("answers for a requester that has gone are accepted");
+}
+
+/// A requester sends more than the responder reads ahead and leaves, and the handler works through
+/// it for longer than the watch goes between two looks: the redial drops none of those requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redial_keeps_the_requests_of_a_requester_that_has_gone() {
+    const REQUESTS: usize = 500;
+    let address = address();
+    let (connected, mut requests) = asked_and_left(&address, REQUESTS).await;
 
     let mut handled = 0;
     {
