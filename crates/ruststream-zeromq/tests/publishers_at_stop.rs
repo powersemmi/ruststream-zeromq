@@ -295,6 +295,26 @@ async fn unread(kind: SocketType, service_binds: bool, at: &str) -> Socket {
     socket
 }
 
+/// Publishes small messages until the SUB `peer` has one: its filter has reached the publisher, so
+/// what is published from here on is queued for it. A PUB drops what it sends before that, and
+/// drops are never held back.
+async fn heard<P>(publisher: &P, name: &str, peer: &Socket)
+where
+    P: Publisher<Payload = ruststream::Take>,
+{
+    timeout(HUNG, async {
+        loop {
+            publish(publisher, name, WARM, 16).await;
+            let got = timeout(Duration::from_millis(50), peer.recv()).await;
+            if got.is_ok_and(|got| got.is_ok()) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the peer's filter arrives");
+}
+
 /// Publishes large messages until one waits for room, and leaves none waiting.
 async fn fill<P>(publisher: &P, name: &str, case: &str)
 where
@@ -412,6 +432,7 @@ async fn a_publish_waiting_for_room_at_a_stop_gets_its_message_back() {
                 .await
                 .expect("connects");
             let publisher = connected.publisher();
+            heard(&publisher, "events", &peer).await;
             assert_refused_at_once(connected, publisher, "events", &format!("fan-out, {case}"))
                 .await;
         } else {
@@ -420,6 +441,7 @@ async fn a_publish_waiting_for_room_at_a_stop_gets_its_message_back() {
                 .await
                 .expect("connects");
             let publisher = connected.publisher();
+            heard(&publisher, "events", &peer).await;
             assert_refused_at_once(connected, publisher, "events", &format!("fan-out, {case}"))
                 .await;
         }
@@ -522,9 +544,7 @@ fn a_peer_that_never_reads_holds_a_stop_for_one_limit_and_is_reported() {
             .await
             .expect("connects");
         let publisher = connected.publisher();
-        // The first publish attaches; the peer's filter arrives a moment later.
-        publish(&publisher, "events", 0, 16).await;
-        sleep(Duration::from_millis(300)).await;
+        heard(&publisher, "events", &peer).await;
         fill(&publisher, "events", "fan").await;
         let fan_took = stop_time(connected).await;
         drop(peer);
@@ -872,9 +892,7 @@ async fn bound_after_a_stop_at_the_limit(at: &str, fan_out: bool) -> Result<(), 
             .await
             .expect("connects");
         let publisher = connected.publisher();
-        // The first publish attaches; the peer's filter arrives a moment later.
-        publish(&publisher, "events", 0, 16).await;
-        sleep(Duration::from_millis(300)).await;
+        heard(&publisher, "events", &peer).await;
         fill(&publisher, "events", "fan-out").await;
         connected.shutdown().await.expect("the stop succeeds");
         let next = ZmqFanout::new(ZmqEndpoint::bind(at))
