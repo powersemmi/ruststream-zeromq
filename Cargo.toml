@@ -20,7 +20,7 @@ ruststream = { version = "0.8.1", default-features = false, features = ["tokio"]
 
 # Floors, not majors: a major-only bound resolves below the APIs used here under minimal-versions.
 # The ZeroMQ client: pure Rust on tokio, with a per-peer queue bounded by its high-water mark.
-omq-tokio = { version = "0.44.0", default-features = false }
+omq-tokio = { version = "0.47.1", default-features = false }
 bytes = "1.5"
 futures = "0.3.30"
 thiserror = "2.0.3"

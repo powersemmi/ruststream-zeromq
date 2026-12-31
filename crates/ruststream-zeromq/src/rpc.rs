@@ -102,6 +102,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::Stream;
 use futures::lock::Mutex;
+#[cfg(feature = "testing")]
+use omq_tokio::message::generated_identity;
 use omq_tokio::message::is_generated_identity;
 use omq_tokio::{Message, Socket, SocketType};
 #[cfg(feature = "asyncapi")]
@@ -151,10 +153,11 @@ pub(crate) const REPLY_ADDRESS_LOCATION: &str = "$message.header#/reply-to";
 /// Builds the reply destination addressing one requesting peer of the ROUTER numbered `router`.
 ///
 /// The ROUTER derives `identity` from the peer that sent the request, over a socket and in process
-/// alike. A peer that named no identity is numbered by the ROUTER, and every ROUTER counts from
-/// zero, so its address carries the ROUTER's own number too: `zmq-reply:<number>.<identity>`. A
-/// named peer is the same peer on every ROUTER: `zmq-reply:<identity>`. Both parts are hex, so the
-/// dot tells the two apart whatever a peer calls itself.
+/// alike. A peer that named no identity is numbered by the ROUTER, and two ROUTERs may give out
+/// the same number, so its address carries the ROUTER's own number too:
+/// `zmq-reply:<number>.<identity>`. A named peer is the same peer on every ROUTER:
+/// `zmq-reply:<identity>`. Both parts are hex, so the dot tells the two apart whatever a peer calls
+/// itself.
 pub(crate) fn reply_address(identity: &[u8], router: u64) -> String {
     let mut address = String::with_capacity(REPLY_PREFIX.len() + 17 + identity.len() * 2);
     address.push_str(REPLY_PREFIX);
@@ -1194,12 +1197,10 @@ pub(crate) fn answers<Env: Envelope>(reply: &ZmqMessage<Env>, correlation: Optio
 }
 
 /// A peer identity no other peer of this process carries, standing in for the one a ROUTER makes
-/// up for a DEALER that names none, in its form.
+/// up for a DEALER that names none, in the client's own form.
 #[cfg(feature = "testing")]
 pub(crate) fn peer_identity() -> Bytes {
-    let mut identity = [0_u8; 9];
-    identity[1..].copy_from_slice(&next_sequence().to_be_bytes());
-    Bytes::copy_from_slice(&identity)
+    generated_identity(next_sequence())
 }
 
 /// The next value of a counter this process shares.

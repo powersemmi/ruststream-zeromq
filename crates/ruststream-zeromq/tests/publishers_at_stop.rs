@@ -34,13 +34,13 @@ const WARM: u64 = u64::MAX;
 /// How long nothing new may arrive before what has not arrived counts as lost.
 const QUIET: Duration = Duration::from_secs(3);
 /// How long something is waited for before it is called hung.
-const HUNG: Duration = Duration::from_secs(30);
+pub(crate) const HUNG: Duration = Duration::from_secs(30);
 /// How long a publisher makes no progress before it is taken to be waiting for room.
 const STALLED: Duration = Duration::from_millis(1500);
 /// What a stop that has nothing to wait for takes at most.
 const AT_ONCE: Duration = Duration::from_secs(1);
 
-fn service_runtime() -> Runtime {
+pub(crate) fn service_runtime() -> Runtime {
     Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -58,7 +58,7 @@ fn number(payload: &[u8]) -> u64 {
     u64::from_be_bytes(payload[..8].try_into().expect("a number"))
 }
 
-async fn publish<P>(publisher: &P, name: &str, n: u64, len: usize)
+pub(crate) async fn publish<P>(publisher: &P, name: &str, n: u64, len: usize)
 where
     P: Publisher<Payload = ruststream::Take>,
 {
@@ -70,14 +70,14 @@ where
 }
 
 /// A subscription of another process, on a runtime of its own, reading all the time.
-struct Reader {
+pub(crate) struct Reader {
     got: std_mpsc::Receiver<u64>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Reader {
-    fn start<B>(broker: B, name: &'static str) -> Self
+    pub(crate) fn start<B>(broker: B, name: &'static str) -> Self
     where
         B: Broker + Send + 'static,
         B::Connected: Subscribe,
@@ -112,7 +112,7 @@ impl Reader {
     }
 
     /// Everything that arrives until all of `expected` has, or nothing has for [`QUIET`].
-    fn arrived(&self, expected: u64) -> BTreeSet<u64> {
+    pub(crate) fn arrived(&self, expected: u64) -> BTreeSet<u64> {
         let mut got = BTreeSet::new();
         while (got.len() as u64) < expected {
             match self.got.recv_timeout(QUIET) {
