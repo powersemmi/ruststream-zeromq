@@ -15,7 +15,7 @@ A requester sends the usual [three frames](./index.md) of the default [envelope]
 The responder's ROUTER puts the DEALER's identity in front of them; ZeroMQ calls that frame the routing envelope.
 The responder reads the identity off and gives the request a `reply-to` header that addresses it.
 
-A DEALER that sets no identity, as this crate's requester does, gets one from the ROUTER, and every ROUTER counts from zero.
+A DEALER that sets no identity, as this crate's requester does, gets one from the ROUTER, and two ROUTERs may give out the same one.
 Its address therefore carries a random number of that ROUTER too: `zmq-reply:<number>.<identity>`, both in hex.
 An answer through another ROUTER is refused with [`ZmqError::Send`](../broker/errors.md).
 A DEALER that names its connection is the same requester on every ROUTER, and its address is `zmq-reply:<identity>`.
