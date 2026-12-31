@@ -89,6 +89,8 @@ The mount names it with `.out_retry(copies).to("greeter.retry")`, where `copies`
 A second handler takes the copy there and answers through a token of the `ZmqRpc`, with `ToRequester`.
 The copy keeps the request's `reply-to` and `correlation-id`, so the requester matches the answer to its request.
 The copy is answered by the replica that took the request: in another one, or after a restart, publishing the answer returns [`ZmqError::Send`](../broker/errors.md).
+A responder that closes while another responder of the broker is open takes its socket with it, so a later answer to one of its requests returns that error too.
+The last responder to close keeps its socket for late answers until another opens.
 
 ZeroMQ acknowledges nothing, so a plain `retry()` makes a copy only under `max_attempts`, and `retry_after` makes one either way.
 The queue takes an [envelope](../wire/envelopes.md) that carries headers, as the default `Frames` does.

@@ -146,7 +146,6 @@ fn identity(message: &Message) -> Bytes {
 mod tests {
     use std::net::TcpListener;
     use std::slice;
-    use std::sync::Weak;
     use std::task::Poll;
     use std::time::Instant;
 
@@ -183,7 +182,7 @@ mod tests {
                     socket: router,
                     number: 0,
                     stalled: Arc::clone(&stalled),
-                    subscription: Weak::new(),
+                    closed: Arc::default(),
                 }]),
                 stalled,
                 address,

@@ -96,7 +96,7 @@ use std::future::{Future, ready};
 use std::hash::BuildHasher;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -115,6 +115,7 @@ use ruststream::{
     PublishMessageError, PublishOutcome, PublishPolicy, Publisher, ServerSpec, Str, Subscribe,
     Subscriber, Take,
 };
+use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 
 #[cfg(feature = "asyncapi")]
@@ -326,16 +327,70 @@ const _: () = assert!(size_of::<ReplyRoute>() == size_of::<Arc<Mutex<Vec<Router>
 
 /// A ROUTER replies go through, with the number the addresses of its anonymous peers carry.
 ///
-/// It outlives its subscription, so a handler still running when the subscription closes answers
-/// through it, until another subscription opens.
+/// It outlives its subscription only while no other responder is open, so a handler still running
+/// when the last one closes answers through it, until another opens. A closed one left beside an
+/// open one would go on being handed requests nobody reads.
 pub(crate) struct Router {
     pub(crate) socket: Socket,
     pub(crate) number: u64,
     /// Its requesters that do not read their answers. Another ROUTER gives the same identities to
     /// other peers, so each keeps its own.
     pub(crate) stalled: Arc<Stalled>,
-    /// Gone once the subscription that reads the ROUTER is.
-    pub(crate) subscription: Weak<()>,
+    /// Zero while the subscription that reads the ROUTER is open, then its place in the order in
+    /// which the subscriptions closed.
+    pub(crate) closed: Arc<AtomicU64>,
+}
+
+/// Lets go of the ROUTERs no answer may take any more: every closed one while a responder is open,
+/// and otherwise all but the one that closed last.
+///
+/// Letting go is dropping the last handle of the socket, which goes on delivering what it took.
+fn let_go_closed(routers: &mut Vec<Router>) {
+    // A subscription may close while this looks, so the marks are read until two reads agree: a
+    // mark is written once, and a decision over a mix of two moments could let go of them all.
+    let read = |routers: &[Router]| {
+        let marks = routers
+            .iter()
+            .map(|router| router.closed.load(Ordering::Acquire));
+        marks.collect::<Vec<_>>()
+    };
+    let mut marks = read(routers);
+    loop {
+        let again = read(routers);
+        if again == marks {
+            break;
+        }
+        marks = again;
+    }
+    // Zero, the mark of an open one, while there is one.
+    let kept = if marks.contains(&0) {
+        0
+    } else {
+        marks.iter().copied().max().unwrap_or_default()
+    };
+    let mut marks = marks.into_iter();
+    routers.retain(|_| marks.next().is_some_and(|at| at == 0 || at == kept));
+}
+
+/// Held by a responder's subscription. Dropping it, when the subscription is dropped, marks its
+/// ROUTER closed and lets go of what that leaves without a use.
+struct Open {
+    routers: Arc<Mutex<Vec<Router>>>,
+    closed: Arc<AtomicU64>,
+    /// The broker's runtime: a subscription may be dropped where there is none.
+    runtime: Handle,
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // From one, since zero says open.
+        self.closed.store(next_sequence() + 1, Ordering::Release);
+        let routers = Arc::clone(&self.routers);
+        // The answers hold this lock across an await, so a drop cannot take it. On a runtime
+        // that has ended there is nothing left to deliver through.
+        self.runtime
+            .spawn(async move { let_go_closed(&mut *routers.lock().await) });
+    }
 }
 
 impl fmt::Debug for RpcShared {
@@ -711,21 +766,28 @@ impl<Env: Envelope> Subscribe for ConnectedZmqRpc<Env> {
             .get_or_init(async || ReplyRoute::Router(Arc::default()))
             .await;
         let number = random_number();
-        let open = Arc::new(());
-        match route {
-            ReplyRoute::Router(routers) => {
-                let mut routers = routers.lock().await;
-                routers.retain(|router| router.subscription.strong_count() > 0);
-                routers.push(Router {
-                    socket: socket.clone(),
-                    number,
-                    stalled: Arc::default(),
-                    subscription: Arc::downgrade(&open),
-                });
-            }
-            // A socket subscription never opens on a broker connected in process.
-            #[cfg(feature = "testing")]
-            ReplyRoute::InProcess(_) => {}
+        // A socket subscription never opens on a broker connected in process.
+        #[cfg(feature = "testing")]
+        let ReplyRoute::Router(routers) = route else {
+            return Err(ZmqError::NotConnected);
+        };
+        #[cfg(not(feature = "testing"))]
+        let ReplyRoute::Router(routers) = route;
+        let open = Open {
+            routers: Arc::clone(routers),
+            closed: Arc::default(),
+            runtime: self.shared.lifecycle.runtime().clone(),
+        };
+        {
+            let mut routers = routers.lock().await;
+            routers.push(Router {
+                socket: socket.clone(),
+                number,
+                stalled: Arc::default(),
+                closed: Arc::clone(&open.closed),
+            });
+            let_go_closed(&mut routers);
+            drop(routers);
         }
         Ok(ZmqRpcSubscriber {
             name: name.to_owned(),
@@ -749,8 +811,8 @@ pub(crate) struct Requests<Env> {
     envelope: Env,
     /// The number of the ROUTER read here.
     router: u64,
-    /// Says to [`Router::subscription`] that this subscription is open.
-    _open: Arc<()>,
+    /// Says to [`Router::closed`] when this subscription closes.
+    _open: Open,
 }
 
 impl<Env: Envelope> Read for Requests<Env> {
@@ -796,9 +858,12 @@ pub(crate) fn read_request<Env: Envelope>(
 ///
 /// A requester that named no identity, as this crate's own does, is addressed by the number the
 /// ROUTER gave it, so its address also carries a number of that ROUTER, and the answer goes through
-/// that ROUTER. Once its subscription has closed and another has opened, after a restart and in
-/// another replica the answer is refused with [`ZmqError::Send`] and comes back with the error. A
-/// requester that named its connection is addressed by its name, on any ROUTER it has connected to.
+/// that ROUTER. The ROUTER of a closed responder answers late only while no other responder of the
+/// broker is open: the last one to close keeps it until another opens, and one that closes beside an
+/// open responder takes it along, so that no request is handed to a socket nobody reads. Without
+/// that ROUTER, after a restart and in another replica the answer is refused with
+/// [`ZmqError::Send`] and comes back with the error. A requester that named its connection is
+/// addressed by its name, on any ROUTER it has connected to.
 ///
 /// A service sends requests through [`ZmqRpcRequest`](crate::ZmqRpcRequest). This publisher also
 /// carries the deprecated [`RequestReply`]: a request goes out over a DEALER socket of its own and
