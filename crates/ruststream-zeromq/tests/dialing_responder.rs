@@ -1,0 +1,214 @@
+//! A responder that dials its requester, when the connection ends and another follows it.
+
+use std::pin::pin;
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use omq_tokio::{Context as Zmq, Message, Options, Socket, SocketType};
+use ruststream::{
+    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Subscribe, Subscriber,
+};
+use ruststream_zeromq::rpc::ConnectedZmqRpc;
+use ruststream_zeromq::{ZmqEndpoint, ZmqRpc, ZmqRpcSubscriber};
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{sleep, timeout};
+
+use crate::loopback::{address, release};
+
+const HUNG: Duration = Duration::from_secs(20);
+
+async fn responder(address: &str) -> (ConnectedZmqRpc, ZmqRpcSubscriber) {
+    let connected = ZmqRpc::new(ZmqEndpoint::connect(address))
+        .connect()
+        .await
+        .expect("connects");
+    let requests = connected.subscribe("greeter").await.expect("subscribes");
+    (connected, requests)
+}
+
+/// A requester of another stack that binds, where the responder dials.
+async fn requester(address: &str) -> Socket {
+    let socket = Zmq::current().socket(
+        SocketType::Dealer,
+        Options::default().linger(Duration::ZERO),
+    );
+    socket.bind(address).await.expect("binds");
+    socket
+}
+
+/// Sends a request and returns the address its answer goes to.
+async fn asked(requester: &Socket, requests: &mut ZmqRpcSubscriber) -> String {
+    let request = Message::multipart(["greeter", "correlation-id: ask-1", "{}"]);
+    timeout(HUNG, requester.send(request))
+        .await
+        .expect("the responder dials")
+        .expect("sends");
+    let request = timeout(HUNG, pin!(requests.stream()).next())
+        .await
+        .expect("the request arrives")
+        .expect("the stream is open")
+        .expect("a request");
+    request.headers().reply_to().expect("an address").to_owned()
+}
+
+/// Why the answer `body` to `to` was refused, `None` for one that was accepted.
+async fn answered(connected: &ConnectedZmqRpc, to: &str, body: &[u8]) -> Option<String> {
+    let message = OutgoingMessage::new(to, body);
+    timeout(HUNG, connected.publisher().publish(message, None))
+        .await
+        .expect("the publish ends")
+        .err()
+        .map(|refused| refused.error().to_string())
+}
+
+async fn got(requester: &Socket) -> Vec<u8> {
+    let answer = timeout(HUNG, requester.recv())
+        .await
+        .expect("an answer arrives")
+        .expect("receives");
+    answer
+        .part_slice(answer.len() - 1)
+        .expect("a payload")
+        .to_vec()
+}
+
+/// Takes `address` for one connection and closes it before any handshake: returns once the
+/// responder has dialed, so it knows that whoever was there before has gone.
+async fn dialed_and_refused(address: &str) {
+    let address = address.strip_prefix("tcp://").expect("a TCP address");
+    let listener = TcpListener::bind(address).await.expect("takes the address");
+    let _refused = timeout(HUNG, listener.accept())
+        .await
+        .expect("the responder dials")
+        .expect("accepts");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_to_a_requester_that_has_gone_is_refused_and_reaches_nobody_else() {
+    let address = address();
+    let first = requester(&address).await;
+    let (connected, mut requests) = responder(&address).await;
+    let to_first = asked(&first, &mut requests).await;
+    release(first).await;
+    dialed_and_refused(&address).await;
+
+    let refused = answered(&connected, &to_first, b"for the first").await;
+    assert!(
+        refused.is_some(),
+        "the answer for the one that left was accepted"
+    );
+
+    // Whoever listens there next gets the answers to its own requests and nothing before them.
+    let second = requester(&address).await;
+    let to_second = asked(&second, &mut requests).await;
+    assert_eq!(
+        answered(&connected, &to_second, b"for the second").await,
+        None
+    );
+    assert_eq!(got(&second).await, b"for the second");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_waits_for_no_requester_that_has_gone() {
+    let address = address();
+    let first = requester(&address).await;
+    let (connected, mut requests) = responder(&address).await;
+    let to_first = asked(&first, &mut requests).await;
+    release(first).await;
+    dialed_and_refused(&address).await;
+    let _ = answered(&connected, &to_first, b"for nobody").await;
+
+    drop(requests);
+    let stopping = Instant::now();
+    timeout(HUNG, connected.shutdown())
+        .await
+        .expect("the stop ends")
+        .expect("stops");
+    assert!(
+        stopping.elapsed() < Duration::from_secs(2),
+        "the stop took {:?}",
+        stopping.elapsed()
+    );
+}
+
+/// Nobody listens at first, then something closes every connection before the handshake, and only
+/// then the requester comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_requester_that_comes_after_failed_dials_is_served() {
+    let address = address();
+    let (connected, mut requests) = responder(&address).await;
+    for _ in 0..3 {
+        dialed_and_refused(&address).await;
+    }
+    let late = requester(&address).await;
+    let to = asked(&late, &mut requests).await;
+    assert_eq!(answered(&connected, &to, b"served").await, None);
+    assert_eq!(got(&late).await, b"served");
+}
+
+/// A peer that accepts and says nothing: its handshake is waited for, not cut off by a second
+/// dial, and a stop waits for neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_says_nothing_is_dialed_once_and_does_not_hold_a_stop() {
+    let address = address();
+    let listener = TcpListener::bind(address.strip_prefix("tcp://").expect("a TCP address"))
+        .await
+        .expect("takes the address");
+    let (connected, requests) = responder(&address).await;
+    let _silent = timeout(HUNG, listener.accept())
+        .await
+        .expect("the responder dials")
+        .expect("accepts");
+    // Many pauses between dials, and well inside the handshake the client still waits for.
+    assert!(
+        timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .is_err(),
+        "a second dial beside the first"
+    );
+    drop(requests);
+    let stopping = Instant::now();
+    timeout(HUNG, connected.shutdown())
+        .await
+        .expect("the stop ends")
+        .expect("stops");
+    assert!(stopping.elapsed() < Duration::from_secs(2));
+}
+
+/// Passes a connection on to `peer` a second late: a handshake far slower than the pause between
+/// dials.
+async fn late(mut dialer: TcpStream, peer: String) {
+    sleep(Duration::from_secs(1)).await;
+    let mut peer = TcpStream::connect(peer.strip_prefix("tcp://").expect("a TCP address"))
+        .await
+        .expect("reaches the requester");
+    let _ = copy_bidirectional(&mut dialer, &mut peer).await;
+}
+
+/// The first dial and the redial that follows a lost connection are both left to finish a slow
+/// handshake: each is the only one made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_handshake_is_finished_by_the_dial_that_began_it() {
+    let (dialed, behind) = (address(), address());
+    let peer = requester(&behind).await;
+    let listener = TcpListener::bind(dialed.strip_prefix("tcp://").expect("a TCP address"))
+        .await
+        .expect("takes the address");
+    let (connected, mut requests) = responder(&dialed).await;
+    for round in 0..2 {
+        let (incoming, _) = timeout(HUNG, listener.accept())
+            .await
+            .expect("the responder dials")
+            .expect("accepts");
+        let passing = tokio::spawn(late(incoming, behind.clone()));
+        let to = tokio::select! {
+            to = asked(&peer, &mut requests) => to,
+            _ = listener.accept() => panic!("a second dial beside dial {round}"),
+        };
+        assert_eq!(answered(&connected, &to, b"slow").await, None);
+        assert_eq!(got(&peer).await, b"slow");
+        // The connection breaks, and the requester stays.
+        passing.abort();
+    }
+}
