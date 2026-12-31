@@ -4,6 +4,7 @@
 use std::hint::spin_loop;
 use std::net::TcpListener;
 use std::pin::pin;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,12 +12,12 @@ use bytes::Bytes;
 use futures::{StreamExt, poll};
 use omq_tokio::{Context as Zmq, Message, Options, Socket, SocketType};
 use ruststream::{
-    Broker, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Publisher, Subscribe,
-    Subscriber, Take,
+    Broker, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, PublishPolicy, Publisher,
+    Subscribe, Subscriber, Take,
 };
 use ruststream_zeromq::{
-    ConnectedZmqRpc, ZmqEndpoint, ZmqFanout, ZmqQueue, ZmqRequest, ZmqRpc, ZmqRpcPublisher,
-    ZmqRpcSubscriber,
+    ConnectedZmqQueue, ConnectedZmqRpc, ZmqEndpoint, ZmqFanout, ZmqFanoutPublish, ZmqQueue,
+    ZmqQueuePublish, ZmqRequest, ZmqRpc, ZmqRpcPublisher, ZmqRpcSubscriber,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -1284,10 +1285,9 @@ a_dropped_publisher_frees_the_address!(
     SocketType::Sub
 );
 
-/// A stop does not wait for ever for a dropped publisher whose peer does not read, and takes
-/// nothing from that peer: what the publisher's socket accepted still arrives after it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dropped_publisher_with_a_slow_peer_holds_a_stop_for_a_bound_and_loses_nothing() {
+/// A queue whose publisher listened on the endpoint and was dropped with its peer's queue full, the
+/// peer, and how many messages the publisher's socket took for it.
+async fn dropped_with_a_slow_peer() -> (ConnectedZmqQueue, Socket, usize) {
     let address = address();
     let peer = Zmq::current().socket(SocketType::Pull, Options::default().recv_hwm(1));
     peer.connect(address.as_str()).await.expect("dials");
@@ -1312,6 +1312,14 @@ async fn a_dropped_publisher_with_a_slow_peer_holds_a_stop_for_a_bound_and_loses
     .await
     .expect("the queue fills");
     drop(publisher);
+    (connected, peer, taken)
+}
+
+/// A stop does not wait for ever for a dropped publisher whose peer does not read, and takes
+/// nothing from that peer: what the publisher's socket accepted still arrives after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_publisher_with_a_slow_peer_holds_a_stop_for_a_bound_and_loses_nothing() {
+    let (connected, peer, taken) = dropped_with_a_slow_peer().await;
 
     let started = Instant::now();
     connected.shutdown().await.expect("shuts down");
@@ -1322,3 +1330,93 @@ async fn a_dropped_publisher_with_a_slow_peer_holds_a_stop_for_a_bound_and_loses
     assert_eq!(arrived(&mut count, taken).await, taken);
     reading.abort();
 }
+
+/// An opening that waits for the same socket ends with the broker, so the stop waits once, not
+/// first for the opening and then for the socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opening_that_waits_for_a_closing_socket_does_not_double_the_bound_of_a_stop() {
+    let (connected, peer, _taken) = dropped_with_a_slow_peer().await;
+    for _ in 0..2 {
+        timeout(Duration::from_millis(200), connected.subscribe("echo"))
+            .await
+            .expect_err("the publisher's socket still holds the address");
+    }
+
+    let started = Instant::now();
+    connected.shutdown().await.expect("shuts down");
+    let held = started.elapsed();
+    assert!(held < BOUND, "{held:?}");
+    drop(peer);
+}
+
+/// How many steps of 100 nanoseconds a publisher is dropped after: more than an opening takes.
+const DROPPED: u64 = 2000;
+
+macro_rules! a_publisher_dropped_beside_whoever_listens_next {
+    ($subscription:ident, $publisher:ident, $broker:ty, $policy:expr) => {
+        a_publisher_dropped_beside_whoever_listens_next!(
+            $subscription,
+            $broker,
+            $policy,
+            async |connected: &<$broker as Broker>::Connected| connected
+                .subscribe("echo")
+                .await
+                .map(drop)
+        );
+        a_publisher_dropped_beside_whoever_listens_next!(
+            $publisher,
+            $broker,
+            $policy,
+            async |connected: &<$broker as Broker>::Connected| $policy
+                .pair(connected)
+                .await
+                .map(drop)
+        );
+    };
+    ($name:ident, $broker:ty, $policy:expr, $next:expr) => {
+        /// A publisher that listens on the endpoint may be dropped at any point of the next one's
+        /// attach, so a growing delay makes the drop meet each point.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $name() {
+            let address = address();
+            let mut refused = Vec::new();
+            for delay in (0..DROPPED).map(|step| Duration::from_nanos(step * 100)) {
+                let connected = <$broker>::new(ZmqEndpoint::bind(address.clone()))
+                    .connect()
+                    .await
+                    .expect("connects");
+                let publisher = $policy.pair(&connected).await.expect("listens");
+                let start = Arc::new(Barrier::new(2));
+                let started = Arc::clone(&start);
+                let dropping = thread::spawn(move || {
+                    started.wait();
+                    let started = Instant::now();
+                    while started.elapsed() < delay {
+                        spin_loop();
+                    }
+                    drop(publisher);
+                });
+                start.wait();
+                if let Err(err) = $next(&connected).await {
+                    refused.push(format!("{delay:?}: {err}"));
+                }
+                dropping.join().expect("drops");
+                connected.shutdown().await.expect("shuts down");
+            }
+            assert_eq!(refused, Vec::<String>::new());
+        }
+    };
+}
+
+a_publisher_dropped_beside_whoever_listens_next!(
+    a_queue_publisher_dropped_beside_a_subscription_leaves_it_the_address,
+    a_queue_publisher_dropped_beside_another_leaves_it_the_address,
+    ZmqQueue,
+    ZmqQueuePublish
+);
+a_publisher_dropped_beside_whoever_listens_next!(
+    a_fanout_publisher_dropped_beside_a_subscription_leaves_it_the_address,
+    a_fanout_publisher_dropped_beside_another_leaves_it_the_address,
+    ZmqFanout,
+    ZmqFanoutPublish
+);
