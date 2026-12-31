@@ -14,7 +14,7 @@ use std::time::Duration;
 use futures::{Stream, StreamExt};
 use omq_tokio::{
     Context, Endpoint as WireEndpoint, Message, MonitorEvent, MonitorRecvError, MonitorStream,
-    MonitorTryRecvError, Options, Socket, SocketType, TrySendError,
+    MonitorTryRecvError, Options, ReconnectPolicy, Socket, SocketType, TrySendError,
 };
 use ruststream::{Settle, Subscriber, nonzero};
 use tokio::runtime::Handle;
@@ -142,7 +142,13 @@ impl Drop for Receiving {
     }
 }
 
-/// A socket of `kind` on the broker's context, with the options every socket of this crate takes:
+/// A socket of `kind` with [`socket_options`], for a test that needs no broker.
+#[cfg(test)]
+pub(crate) fn socket(context: &Context, kind: SocketType, read_ahead: NonZeroUsize) -> Socket {
+    context.socket(kind, socket_options(kind, read_ahead))
+}
+
+/// The options every socket of this crate takes:
 /// a receive queue of `read_ahead` messages per peer, a PUB that waits for a slow subscriber
 /// instead of dropping its messages, and a ROUTER that reports an answer to a peer that has gone.
 ///
@@ -150,7 +156,7 @@ impl Drop for Receiving {
 /// and dropping it withdraws the request no peer has taken: the caller was told it failed, so a
 /// responder that comes up later must not run it. Every other socket delivers what it accepted, as
 /// a libzmq socket does: a publish that returned is not lost because its publisher went away.
-pub(crate) fn socket(context: &Context, kind: SocketType, read_ahead: NonZeroUsize) -> Socket {
+fn socket_options(kind: SocketType, read_ahead: NonZeroUsize) -> Options {
     let read_ahead = u32::try_from(read_ahead.get()).unwrap_or(u32::MAX);
     let options = Options::default()
         .recv_hwm(read_ahead)
@@ -159,11 +165,10 @@ pub(crate) fn socket(context: &Context, kind: SocketType, read_ahead: NonZeroUsi
         SocketType::Dealer => options.linger(Duration::ZERO),
         _ => options.linger_forever(),
     };
-    let options = Options {
+    Options {
         xpub_nodrop: true,
         ..options
-    };
-    context.socket(kind, options)
+    }
 }
 
 /// What a broker connected in the test harness runs over: the ZMTP sockets `connect` attaches,
@@ -378,7 +383,14 @@ impl Lifecycle {
 
     /// A socket of `kind` on this broker's context, reading `read_ahead` messages ahead per peer.
     pub(crate) fn socket(&self, kind: SocketType, read_ahead: NonZeroUsize) -> Socket {
-        socket(&self.context, kind, read_ahead)
+        let mut options = socket_options(kind, read_ahead);
+        // While the connection to a dialed address is down, a ROUTER that redials by itself keeps
+        // its answers and gives them to whoever listens there next. So its redial is off, and
+        // `dial::responder` dials again with nothing kept.
+        if kind == SocketType::Router && self.endpoint.side() == Side::Connect {
+            options.reconnect = ReconnectPolicy::Disabled;
+        }
+        self.context.socket(kind, options)
     }
 
     /// Refuses a broker that has shut down. Answers whether a subscription of this service has
@@ -561,7 +573,12 @@ impl Lifecycle {
                 .map(Held::endpoint),
             Side::Connect => {
                 let address = self.endpoint.address();
-                let (dialing, first) = dial::subscription(socket, address, self.closing());
+                let dial = if socket.socket_type() == SocketType::Router {
+                    dial::responder
+                } else {
+                    dial::subscription
+                };
+                let (dialing, first) = dial(socket, address, self.closing());
                 if let Ok(Ok(Some(refused))) = timeout(PEER_WINDOW, first).await {
                     return Err(dial::refused(address, refused));
                 }
