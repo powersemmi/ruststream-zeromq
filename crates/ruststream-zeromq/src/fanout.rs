@@ -631,6 +631,11 @@ impl<Env: Envelope> Publisher for ZmqFanoutPublisher<Env> {
                     msg,
                 ));
             }
+            // A stop that came while the socket attached has closed it, or never will: asked
+            // again while the message is still whole.
+            if let Err(closed) = lifecycle.ensure_open() {
+                return Err(PublishMessageError::with_message(closed, msg));
+            }
             self.socket.get().expect("the attach installs the socket")
         };
         // Framed only once every refusal is behind it: the frames take the payload, and a refusal

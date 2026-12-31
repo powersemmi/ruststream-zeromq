@@ -568,7 +568,9 @@ async fn hand_over(
     tokio::select! {
         biased;
         () = dial::shutdown(lifecycle.closing()) => Err(ZmqError::NotConnected),
-        sent = limit.run(send(dealer, Waits::ForRoom, lifecycle.stops(), name, request)) => match sent {
+        sent = limit.run(
+            send(dealer, Waits::ForRoom, lifecycle.stops(), name, request),
+        ) => match sent {
             Ok(sent) => Ok(sent?),
             Err(_) => Err(ZmqError::RequestTimeout),
         },
