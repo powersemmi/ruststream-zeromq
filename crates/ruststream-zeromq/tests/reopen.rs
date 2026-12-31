@@ -430,6 +430,37 @@ async fn a_requester_that_never_reads_holds_neither_a_reopening_nor_a_stop_for_l
     drop((first.requester, other.requester));
 }
 
+/// An answer that finds no ROUTER, because the closed one is still delivering and the next has not
+/// bound yet, comes back to its handler as one refused after the reopening does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_refused_during_a_reopening_comes_back() {
+    let address = address();
+    let connected = bound_rpc(&address).await;
+    let mut subscriber = connected.subscribe("echo").await.expect("opens");
+    let unread = unread(&address, &connected, &mut subscriber).await;
+    let other = dealer(&address, Options::default()).await;
+    let to = asked(&other, &mut subscriber).await;
+    drop(subscriber);
+    timeout(Duration::from_millis(500), connected.subscribe("echo"))
+        .await
+        .expect_err("the closed socket still holds the address");
+
+    let late = OutgoingMessage::new(&to, b"late").with_headers(HeaderMap::new());
+    let refused = connected
+        .publisher()
+        .publish(late, None)
+        .await
+        .expect_err("its ROUTER is closing");
+    let reason = refused.error().to_string();
+    assert!(reason.contains("no responder"), "{reason}");
+    let message = refused.into_message().expect("the answer comes back");
+    assert_eq!(message.payload(), b"late");
+
+    connected.shutdown().await.expect("shuts down");
+    let _sent_or_refused = ended(unread.standing).await;
+    drop((unread.requester, other));
+}
+
 /// A raw sending socket that dials `address` and sends `message` until it is told to stop.
 async fn sending(kind: SocketType, address: &str, message: Message) -> JoinHandle<()> {
     let socket = Zmq::current().socket(kind, Options::default().linger(Duration::ZERO));
