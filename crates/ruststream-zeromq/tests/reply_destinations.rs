@@ -217,7 +217,6 @@ async fn a_publish_the_bound_queue_would_hand_back_is_refused_in_the_sockets_wor
 /// invalid mount at startup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_name_on_a_bound_queue_is_refused_as_it_opens() {
-    // A fixed port: a second bind of port 0 would take another ephemeral port and succeed.
     let address = address();
     let socket = ZmqQueue::new(ZmqEndpoint::bind(address.clone()))
         .connect()
