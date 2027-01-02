@@ -714,9 +714,9 @@ impl Lifecycle {
             return Err(endpoint_taken(subscription, &held.subscription));
         }
         release().await;
-        // A publisher that attached while the endpoint was free listens on it itself: on a fixed
-        // port the bind below would find the address taken, and on port zero the publisher would
-        // keep sending to its own listener, which nothing reads.
+        // A publisher that attached while the endpoint was free listens on it itself, and the bind
+        // below would find the address taken, on port zero too: it asks for the port that
+        // publisher got.
         // Such a publisher gives up its listener and dials the subscription once it has bound;
         // its socket stays the one it publishes through, so a publish never waits for this.
         // Held from before the wait for the closing sockets: one dropped after that wait would
@@ -1452,8 +1452,8 @@ pub(crate) fn returns_to_subscription(name: &str, subscription: &str) -> ZmqErro
 }
 
 /// The refusal of a second subscription on an endpoint this service binds: the endpoint is one
-/// listening socket, read by the subscription that bound it, and another subscription would bind
-/// a socket of its own that nothing dials (on an ephemeral port) or fail to bind (on a fixed one).
+/// listening socket, read by the subscription that bound it, and another subscription would find
+/// its address taken, on port zero too, where it asks for the port the system picked.
 pub(crate) fn endpoint_taken(subscription: &str, holder: &str) -> ZmqError {
     ZmqError::Invalid(format!(
         "subscription '{subscription}' cannot open on the endpoint this broker binds: this \
