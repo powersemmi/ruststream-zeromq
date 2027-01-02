@@ -640,7 +640,9 @@ impl<Env: Envelope> BatchSubscriber for ZmqSubscriber<Env> {
 ///
 /// Paired by the runtime on the bind side, the socket listens from the moment the service starts,
 /// so a PULL peer that dials the endpoint connects before the first push. A publisher that dials,
-/// or one taken from a `publisher()` constructor, attaches on its first publish.
+/// or one taken from a `publisher()` constructor, attaches on its first publish. Make it once and
+/// keep it: publishers made one after another while nobody listens at the dialed address send
+/// through one socket and share its queue.
 ///
 /// On an endpoint a subscription of this service bound, the socket dials that subscription, so a
 /// publish reaches it and nothing else: one under the subscription's own name (a retry copy, a
@@ -736,6 +738,9 @@ async fn attach(lifecycle: &SharedLifecycle, deadline: Instant) -> Result<Attach
             false,
             false,
         ));
+    }
+    if let Some(outlet) = lifecycle.outlet_aside() {
+        return Ok(Attached::new(Sender::Socket(outlet), None, false, false));
     }
     if let Some(outlet) = lifecycle.listening_outlet() {
         return Ok(Attached::new(Sender::Socket(outlet), None, true, false));

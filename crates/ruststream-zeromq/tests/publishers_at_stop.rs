@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
-use omq_tokio::{Context as Zmq, Options, Socket, SocketType};
+use omq_tokio::{Context as Zmq, MonitorEvent, Options, Socket, SocketType};
 use ruststream::nonzero;
 use ruststream::prelude::*;
 use ruststream::{
@@ -1171,4 +1171,219 @@ async fn a_stop_keeps_what_is_still_queued_for_an_own_subscription_that_reopened
     }
     stop_time(connected).await;
     assert_eq!(yielded(own).await.len() as u64, QUEUED);
+}
+
+/// How many publishers the tests of short-lived publishers make.
+const ONE_MESSAGE_EACH: u64 = 50;
+/// How long a stop gives a socket to deliver what it accepted.
+const LIMIT: Duration = Duration::from_secs(5);
+
+/// Makes a publisher, publishes `n` through it and drops it.
+async fn publish_once(connected: &ConnectedZmqQueue<impl ruststream_zeromq::EndpointRole>, n: u64) {
+    let publisher = ZmqQueuePublish.pair(connected).await.expect("pairs");
+    publish(&publisher, "jobs", n, 16).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publishers_made_for_each_message_share_one_socket_while_nobody_listens() {
+    let at = address();
+    let connected = ZmqQueue::new(ZmqEndpoint::connect(at.clone()))
+        .connect()
+        .await
+        .expect("connects");
+    for n in 0..ONE_MESSAGE_EACH {
+        publish_once(&connected, n).await;
+    }
+    let peer = Zmq::current().socket(SocketType::Pull, Options::default());
+    let mut events = peer.monitor();
+    peer.bind(at.as_str()).await.expect("binds");
+    for _ in 0..ONE_MESSAGE_EACH {
+        timeout(HUNG, peer.recv())
+            .await
+            .expect("a message in time")
+            .expect("a message");
+    }
+    // Every connection that delivered a message has its handshake reported by now.
+    let mut handshakes = 0;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, MonitorEvent::HandshakeSucceeded { .. }) {
+            handshakes += 1;
+        }
+    }
+    assert_eq!(handshakes, 1);
+    connected.shutdown().await.expect("shuts down");
+}
+
+#[tokio::test]
+async fn a_stop_waits_one_limit_and_warns_once_for_publishers_made_for_each_message() {
+    let (log, _capturing) = Warnings::capture();
+    let connected = ZmqQueue::new(ZmqEndpoint::connect(address()))
+        .connect()
+        .await
+        .expect("connects");
+    for n in 0..ONE_MESSAGE_EACH {
+        publish_once(&connected, n).await;
+    }
+    let stopping = Instant::now();
+    connected.shutdown().await.expect("shuts down");
+    // Nobody takes what is queued, so the stop waits to its limit and no further.
+    let stopped = stopping.elapsed();
+    assert!(stopped >= LIMIT && stopped < LIMIT + AT_ONCE, "{stopped:?}");
+    let warnings = log.lines();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publisher_dropped_while_its_peer_is_connected_leaves_no_task_behind() {
+    let at = address();
+    let peer = Zmq::current().socket(SocketType::Pull, Options::default());
+    peer.bind(at.as_str()).await.expect("binds");
+    let connected = ZmqQueue::new(ZmqEndpoint::connect(at))
+        .connect()
+        .await
+        .expect("connects");
+    let before = Handle::current().metrics().num_alive_tasks();
+    let publisher = connected.publisher();
+    publish(&publisher, "jobs", 0, 16).await;
+    // The peer has it, so the publisher's socket is connected when the publisher goes.
+    timeout(HUNG, peer.recv())
+        .await
+        .expect("a message in time")
+        .expect("a message");
+    drop(publisher);
+    tasks_settle(before).await;
+    connected.shutdown().await.expect("shuts down");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_peer_takes_what_publishers_made_for_each_message_in_order() {
+    let at = address();
+    let connected = ZmqQueue::new(ZmqEndpoint::connect(at.clone()))
+        .connect()
+        .await
+        .expect("connects");
+    let before = Handle::current().metrics().num_alive_tasks();
+    for n in 0..ONE_MESSAGE_EACH {
+        publish_once(&connected, n).await;
+    }
+    let peer = ZmqQueue::new(ZmqEndpoint::bind(at))
+        .connect()
+        .await
+        .expect("connects");
+    let mut subscriber = peer.subscribe("jobs").await.expect("subscribes");
+    let mut got = Vec::new();
+    {
+        let mut stream = std::pin::pin!(subscriber.stream());
+        while got.len() < usize::try_from(ONE_MESSAGE_EACH).expect("a count") {
+            let delivery = timeout(HUNG, stream.next())
+                .await
+                .expect("a delivery in time")
+                .expect("open")
+                .expect("a delivery");
+            got.push(number(delivery.payload()));
+        }
+    }
+    assert_eq!(got, (0..ONE_MESSAGE_EACH).collect::<Vec<_>>());
+    // The peer took everything, so the socket kept aside has closed: what is left of the tasks
+    // is the subscription's.
+    drop(subscriber);
+    peer.shutdown().await.expect("the peer stops");
+    tasks_settle(before).await;
+    connected.shutdown().await.expect("shuts down");
+}
+
+#[test]
+fn a_peer_that_comes_during_a_stop_takes_what_publishers_made_for_each_message_left() {
+    let at = address();
+    let runtime = service_runtime();
+    let connected = runtime.block_on(async {
+        let connected = ZmqQueue::new(ZmqEndpoint::connect(at.clone()))
+            .connect()
+            .await
+            .expect("connects");
+        for n in 0..ONE_MESSAGE_EACH {
+            publish_once(&connected, n).await;
+        }
+        connected
+    });
+    let stop = runtime.spawn(connected.shutdown());
+    pause(Duration::from_secs(1));
+    assert!(
+        !stop.is_finished(),
+        "the stop waits for the queued messages"
+    );
+    let reader = Reader::start(ZmqQueue::new(ZmqEndpoint::bind(at)), "jobs");
+    assert_eq!(
+        reader.arrived(ONE_MESSAGE_EACH),
+        (0..ONE_MESSAGE_EACH).collect::<BTreeSet<_>>()
+    );
+    runtime
+        .block_on(stop)
+        .expect("the stop runs")
+        .map_err(|_| ())
+        .expect("the stop succeeds");
+}
+
+#[tokio::test]
+async fn a_stop_that_overtakes_a_publisher_taking_the_socket_left_behind_returns_its_message() {
+    let (log, _capturing) = Warnings::capture();
+    let connected = ZmqQueue::new(ZmqEndpoint::connect(address()))
+        .connect()
+        .await
+        .expect("connects");
+    publish_once(&connected, 0).await;
+    let publisher = connected.publisher();
+    assert_returned_by_an_attach_the_stop_overtook(connected, publisher, "jobs", "queue").await;
+    // The message accepted before the stop was still waited for, and is reported.
+    let warnings = log.lines();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broker_does_not_take_the_socket_another_broker_left_behind() {
+    let at = address();
+    let mut brokers = Vec::new();
+    for n in 0..2 {
+        let connected = ZmqQueue::new(ZmqEndpoint::connect(at.clone()))
+            .connect()
+            .await
+            .expect("connects");
+        publish_once(&connected, n).await;
+        brokers.push(connected);
+    }
+    let peer = Zmq::current().socket(SocketType::Pull, Options::default());
+    let mut events = peer.monitor();
+    peer.bind(at.as_str()).await.expect("binds");
+    // Counted as they come: a socket left behind closes once its message is taken.
+    let two_connections = async {
+        let mut connections = 0;
+        while connections < 2 {
+            if let MonitorEvent::HandshakeSucceeded { .. } = events.recv().await.expect("an event")
+            {
+                connections += 1;
+            }
+        }
+    };
+    timeout(Duration::from_secs(10), two_connections)
+        .await
+        .expect("each broker dials with a socket of its own");
+    for connected in brokers {
+        connected.shutdown().await.expect("shuts down");
+    }
+}
+
+/// A PUB with no peer holds no message, so nothing of it is kept.
+#[tokio::test]
+async fn a_fan_out_publisher_dropped_while_nobody_listens_leaves_no_task_behind() {
+    let connected = ZmqFanout::new(ZmqEndpoint::connect(address()))
+        .connect()
+        .await
+        .expect("connects");
+    let before = Handle::current().metrics().num_alive_tasks();
+    for n in 0..ONE_MESSAGE_EACH {
+        let publisher = connected.publisher();
+        publish(&publisher, "events", n, 16).await;
+    }
+    tasks_settle(before).await;
+    connected.shutdown().await.expect("shuts down");
 }

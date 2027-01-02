@@ -28,6 +28,8 @@ A handler body therefore imports `ruststream::prelude::*` alone and bounds its p
 A publisher on the bind side attaches its socket when the service starts, so a peer that dials it connects before the first message.
 Each peer's send queue is bounded by the client's high-water mark, 1000 messages, and a publish waits while every peer's queue is full.
 A publisher that dials attaches on its first publish, and a message sent before its peer is up is queued to the peer and delivered when it appears.
+A publisher is made once and kept.
+Queue publishers made one after another while nobody listens send through one socket and its one queue, so a publish waits for room there as it does for a kept publisher.
 A name nobody knows yet is different: there is no address to queue for, so the publish is not queued.
 It waits five seconds for the name and then fails with [`ZmqError::Send`](../broker/errors.md), carrying the message back whole; publishes made meanwhile wait the same five seconds together, and the next one looks the name up again.
 On the bind side, a queue's publish with no peer fails after five seconds with [`ZmqError::Send`](../broker/errors.md), "no connected peer", and the error carries the message back whole.
