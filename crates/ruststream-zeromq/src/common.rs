@@ -18,7 +18,7 @@ use omq_tokio::{
 };
 use ruststream::{Settle, Subscriber, nonzero};
 use tokio::runtime::Handle;
-use tokio::sync::{OnceCell, oneshot, watch};
+use tokio::sync::{Notify, OnceCell, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -217,6 +217,10 @@ pub(crate) struct Lifecycle {
     /// the sending end of the pattern, which takes nothing, so a publisher of the same broker has
     /// nowhere to send.
     dialer: OnceCell<String>,
+    /// The PUSH sockets of dialing publishers that have gone and had no peer to drain them: the
+    /// next publisher sends through one instead of dialing once more. A peer, or the stop, takes
+    /// its socket back to be closed.
+    aside: StdMutex<Vec<Aside>>,
     /// [`CLOSED`] and [`UNSUBSCRIBED`], in one byte so that a publish reads both with one load.
     state: AtomicU8,
     /// Set by a shutdown, for whoever is waiting for a peer's name to be found.
@@ -258,6 +262,13 @@ struct PickedPortRefused {
     port: u16,
     configured: String,
     source: omq_tokio::Error,
+}
+
+/// A dialing socket whose publishers have gone, kept with what its close task is told.
+#[derive(Debug)]
+struct Aside {
+    socket: Socket,
+    publishing: Publishing,
 }
 
 /// The socket a subscription in this process bound on the endpoint.
@@ -318,6 +329,7 @@ impl Lifecycle {
             binding: tokio::sync::Mutex::new(()),
             listening: StdMutex::new(Vec::new()),
             dialer: OnceCell::new(),
+            aside: StdMutex::new(Vec::new()),
             state: AtomicU8::new(0),
             closing: watch::Sender::new(false),
             closing_sockets,
@@ -582,7 +594,14 @@ impl Lifecycle {
         local: Option<Arc<Listener>>,
     ) -> Outlet {
         let (released, release) = oneshot::channel();
-        let address = Arc::new(StdMutex::new(listening));
+        // A PUSH that neither listens nor reaches a subscription of this service keeps what it
+        // accepted for a process it dials. A PUB with no peer holds nothing, and closes at once.
+        let keeps_for_a_peer =
+            socket.socket_type() == SocketType::Push && listening.is_none() && local.is_none();
+        let shared = Arc::new(Shared {
+            listens_on: StdMutex::new(listening),
+            put_aside: Notify::new(),
+        });
         let own = Arc::new(OnceLock::new());
         if let Some(listener) = local {
             let _ = own.set(OwnDial {
@@ -597,7 +616,7 @@ impl Lifecycle {
                 self.closing(),
                 Arc::clone(&own),
                 Arc::downgrade(self),
-                Arc::clone(&address),
+                Arc::clone(&shared),
                 Arc::from(self.endpoint.address()),
             ),
             &self.runtime,
@@ -605,10 +624,15 @@ impl Lifecycle {
         Outlet {
             socket,
             publishing: Some(Arc::new(Publishing {
-                address,
+                shared,
                 own,
                 addresses: self.closing_sockets.clone(),
                 released,
+                aside: if keeps_for_a_peer {
+                    Arc::downgrade(self)
+                } else {
+                    Weak::new()
+                },
             })),
             gone: CancellationToken::new(),
         }
@@ -844,6 +868,57 @@ impl Lifecycle {
         })
     }
 
+    /// Keeps `socket` for the next publisher unless the broker has stopped, and has its close
+    /// task ask whether a peer is there to drain it.
+    fn set_aside(&self, socket: &Socket, publishing: Publishing) -> Result<(), Publishing> {
+        let mut aside = self.aside.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.ensure_open().is_err() {
+            return Err(publishing);
+        }
+        let shared = Arc::clone(&publishing.shared);
+        aside.push(Aside {
+            socket: socket.clone(),
+            publishing,
+        });
+        drop(aside);
+        shared.put_aside.notify_one();
+        Ok(())
+    }
+
+    /// A socket a publisher left behind, for the next publisher.
+    pub(crate) fn outlet_aside(&self) -> Option<Outlet> {
+        let aside = self
+            .aside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()?;
+        Some(Outlet {
+            socket: aside.socket,
+            publishing: Some(Arc::new(aside.publishing)),
+            gone: CancellationToken::new(),
+        })
+    }
+
+    /// Whether the socket of the close task that was given `shared` is kept aside now.
+    fn lies_aside(&self, shared: &Arc<Shared>) -> bool {
+        let aside = self.aside.lock().unwrap_or_else(PoisonError::into_inner);
+        aside
+            .iter()
+            .any(|aside| Arc::ptr_eq(&aside.publishing.shared, shared))
+    }
+
+    /// Takes the socket of the close task that was given `shared` out of those kept aside, if it
+    /// is there. Dropping it releases the socket to that task.
+    fn take_back(&self, shared: &Arc<Shared>) -> bool {
+        let mut aside = self.aside.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = aside
+            .iter()
+            .position(|aside| Arc::ptr_eq(&aside.publishing.shared, shared));
+        let taken = found.map(|index| aside.swap_remove(index));
+        drop(aside);
+        taken.is_some()
+    }
+
     /// Attaches a sending socket to `target`, a place [`send_target`](Self::send_target) named.
     ///
     /// A socket that listens waits for a closed subscription or a dropped publisher to let the
@@ -922,24 +997,33 @@ pub(crate) struct Outlet {
     gone: CancellationToken,
 }
 
-/// The address a publisher's socket listens on, if it listens.
-type ListensOn = Arc<StdMutex<Option<WireEndpoint>>>;
+/// What a socket's publishers and its close task both reach.
+#[derive(Debug)]
+struct Shared {
+    /// The address the socket listens on, if it listens, until a subscription takes it over.
+    listens_on: StdMutex<Option<WireEndpoint>>,
+    /// Rung each time the socket is put aside.
+    put_aside: Notify,
+}
 
 /// What [`close_publisher`] is told about its socket.
 #[derive(Debug)]
 struct Publishing {
-    /// The address the socket listens on, until a subscription takes it over.
-    address: ListensOn,
+    shared: Arc<Shared>,
     own: Arc<OnceLock<OwnDial>>,
     /// The tracker of the sockets whose addresses whoever listens next waits for.
     addresses: TaskTracker,
     /// Sent once the last publisher has gone, with the token that holds the address's place in
     /// `addresses` until the socket has closed.
     released: oneshot::Sender<Option<TaskTrackerToken>>,
+    /// Where the socket is kept aside once its publishers have gone: the broker, for a PUSH that
+    /// dials another process, and nowhere otherwise.
+    aside: Weak<Lifecycle>,
 }
 
 /// The one way a publisher's socket closes, listening or dialing, whether its publishers went
-/// first or the broker's stop did.
+/// first or the broker's stop did. A dialing PUSH whose publishers have gone is not closed until a
+/// peer is connected to it or the broker stops: until then it serves the next publisher.
 ///
 /// In a running service, and once its broker was dropped without a shutdown, the socket delivers
 /// what it accepted for as long as that takes. A stop gives it [`CLOSE_LINGER`] more, counted from
@@ -960,14 +1044,19 @@ async fn close_publisher(
     closing: watch::Receiver<bool>,
     own: Arc<OnceLock<OwnDial>>,
     lifecycle: Weak<Lifecycle>,
-    listens_on: ListensOn,
+    shared: Arc<Shared>,
     endpoint: Arc<str>,
 ) {
     // A token sent after the stop stays in the channel, which lives as long as this task.
     let _address = tokio::select! {
         address = &mut release => address.ok().flatten(),
         () = stop(closing.clone()) => None,
+        () = peer_for_one_aside(&socket, &lifecycle, &shared) => None,
     };
+    // A stop closes it: no publisher may take it from here on.
+    if let Some(lifecycle) = lifecycle.upgrade() {
+        lifecycle.take_back(&shared);
+    }
     let mut only_own = false;
     let mut dialed = None;
     if let Some(own) = own.get() {
@@ -993,7 +1082,8 @@ async fn close_publisher(
         deliver_and_close(socket, closing, endpoint).await;
         // Empty for a socket that dials, and for one whose listener a subscription took over:
         // a socket that dials a subscription of its own service listens nowhere.
-        let listened = listens_on
+        let listened = shared
+            .listens_on
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
@@ -1051,6 +1141,35 @@ async fn close_publisher(
     } else {
         // Goes on to its limit in a task of its own, which no stop waits for.
         drop(tokio::spawn(close));
+    }
+}
+
+/// Resolves once a socket kept aside has a peer to drain it, which takes it back. While a
+/// publisher holds the socket, it waits for the next drop.
+async fn peer_for_one_aside(socket: &Socket, lifecycle: &Weak<Lifecycle>, shared: &Arc<Shared>) {
+    loop {
+        // Before the question, so that no change between the two is missed.
+        let seen = socket.connections_generation();
+        if lifecycle
+            .upgrade()
+            .is_some_and(|lifecycle| lifecycle.lies_aside(shared))
+            // No wait: the answer is who has finished a handshake by now.
+            && socket.wait_connected(1, Duration::ZERO).await.is_ok()
+            && lifecycle
+                .upgrade()
+                .is_some_and(|lifecycle| lifecycle.take_back(shared))
+        {
+            return;
+        }
+        tokio::select! {
+            () = shared.put_aside.notified() => {}
+            changed = socket.connections_changed(seen) => {
+                // Closed only by the task that waits here, or with the broker's runtime.
+                if changed.is_err() {
+                    pending::<()>().await;
+                }
+            }
+        }
     }
 }
 
@@ -1160,8 +1279,16 @@ async fn has_accepted_peer(socket: &Socket, accepted_up_to: Option<u64>) -> bool
 impl Drop for Outlet {
     fn drop(&mut self) {
         if let Some(publishing) = self.publishing.take().and_then(Arc::into_inner) {
+            let publishing = match publishing.aside.upgrade() {
+                Some(lifecycle) => match lifecycle.set_aside(&self.socket, publishing) {
+                    Ok(()) => return,
+                    Err(publishing) => publishing,
+                },
+                None => publishing,
+            };
             let listens = publishing
-                .address
+                .shared
+                .listens_on
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some();
@@ -1201,7 +1328,8 @@ impl Outlet {
     async fn unlisten(&self) -> Option<GaveUp> {
         let listening = self.publishing.as_ref().and_then(|publishing| {
             publishing
-                .address
+                .shared
+                .listens_on
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
