@@ -30,6 +30,7 @@ mod publisher_before_subscription;
 mod publishers_at_stop;
 mod redelivery;
 mod reopen;
+mod reopen_port_zero;
 mod reply_address;
 mod reply_destinations;
 mod requester;

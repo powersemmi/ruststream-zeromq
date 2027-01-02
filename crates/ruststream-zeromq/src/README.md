@@ -65,8 +65,8 @@ item's own documentation keeps the detail.
 - [ZmqRpc][c-rpc]: [`ZmqRpc`], DEALER/ROUTER, request and reply; module [`rpc`].
 - [ZmqEndpoint][c-endpoint]: [`ZmqEndpoint`], an address on `tcp://` or `ipc://` and the side
   this process takes.
-- [bind][c-bind]: [`ZmqEndpoint::bind`], one subscription per bound endpoint, and port zero
-  resolved by [`ConnectedZmqQueue::bound_address`] and its twins.
+- [bind][c-bind]: [`ZmqEndpoint::bind`], one subscription per bound endpoint, and port zero,
+  picked once and read with [`ConnectedZmqQueue::bound_address`] and its twins.
 - [connect][c-connect]: [`ZmqEndpoint::connect`], subscriptions that dial a sending peer.
 - [EndpointRole][c-role]: [`EndpointRole`], the side as a type, [`Bind`] or [`Connect`].
 - [Startup][c-startup]: the endpoint check at connect, and a socket per subscription as it opens.

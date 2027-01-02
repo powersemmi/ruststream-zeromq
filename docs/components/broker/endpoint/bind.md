@@ -17,7 +17,8 @@ So two kinds of work take two brokers, each on an endpoint of its own.
 When the subscription closes, the endpoint is free for the next one.
 
 The subscription binds its socket as it opens, and a port another process holds fails startup, as [Startup](../startup.md) describes.
-With port zero, as in `tcp://127.0.0.1:0`, the system picks the port when the subscription binds.
+With port zero, as in `tcp://127.0.0.1:0`, the system picks the port once for the broker's life, when a subscription or a publisher first listens there.
+A subscription that opens again asks for the same port, and if another process has taken it in between, the opening fails with an error that names the port.
 A publisher of the same service dials the port the system picked, so a service that holds both ends runs with no fixed port.
 
 A broker that binds an endpoint and has no subscription on it listens through its [publisher](../../publishing/index.md) from the moment the service starts, and the peers dial it before its first publish.

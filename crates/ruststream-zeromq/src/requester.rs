@@ -510,7 +510,8 @@ async fn reach_in_process(
     address: &str,
     limit: Limit,
 ) -> Result<(), ZmqError> {
-    let reachable = lifecycle.local_listener().is_some() || dialable(address)?;
+    let reachable =
+        lifecycle.local_listener().is_some() || dialable(address, lifecycle.port_picked())?;
     while !limit.passed() {
         lifecycle.ensure_open()?;
         if reachable
@@ -530,13 +531,14 @@ async fn reach_in_process(
 }
 
 /// Whether a DEALER that dials the endpoint as it is configured can meet a responder there. It
-/// cannot on port zero: a responder that binds it later is on a port the system chooses.
+/// cannot on port zero until the system has picked the port: a responder that binds it for the
+/// first time is on a port nobody knows yet.
 ///
 /// # Errors
 ///
 /// Returns the client's refusal of an address it does not dial.
 #[cfg(feature = "testing")]
-fn dialable(address: &str) -> Result<bool, ZmqError> {
+fn dialable(address: &str, port_picked: bool) -> Result<bool, ZmqError> {
     match address.parse() {
         Ok(WireEndpoint::Tcp {
             host: Host::Wildcard,
@@ -545,7 +547,7 @@ fn dialable(address: &str) -> Result<bool, ZmqError> {
             address,
             omq_tokio::Error::InvalidEndpoint("cannot connect to wildcard host".to_owned()),
         )),
-        Ok(WireEndpoint::Tcp { port, .. }) => Ok(port != 0),
+        Ok(WireEndpoint::Tcp { port, .. }) => Ok(port != 0 || port_picked),
         Ok(_) => Ok(true),
         Err(error) => Err(dial::refused(address, error)),
     }

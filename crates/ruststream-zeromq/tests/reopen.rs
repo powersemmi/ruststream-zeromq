@@ -62,7 +62,7 @@ fn dealer(address: &str, options: Options) -> impl Future<Output = Socket> {
 }
 
 /// A requester's request in the frames the pattern reads.
-fn request() -> Message {
+pub(crate) fn request() -> Message {
     Message::multipart([
         Bytes::from_static(b"echo"),
         Bytes::new(),
@@ -462,7 +462,7 @@ async fn an_answer_refused_during_a_reopening_comes_back() {
 }
 
 /// A raw sending socket that dials `address` and sends `message` until it is told to stop.
-async fn sending(kind: SocketType, address: &str, message: Message) -> JoinHandle<()> {
+pub(crate) async fn sending(kind: SocketType, address: &str, message: Message) -> JoinHandle<()> {
     let socket = Zmq::current().socket(kind, Options::default().linger(Duration::ZERO));
     socket.connect(address).await.expect("dials");
     tokio::spawn(async move {
@@ -473,7 +473,7 @@ async fn sending(kind: SocketType, address: &str, message: Message) -> JoinHandl
     })
 }
 
-fn pushed() -> Message {
+pub(crate) fn pushed() -> Message {
     Message::multipart([
         Bytes::from_static(b"echo"),
         Bytes::new(),

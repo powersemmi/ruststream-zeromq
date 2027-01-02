@@ -283,6 +283,9 @@ pub struct ZmqEndpoint<Role = Bind> {
 impl ZmqEndpoint<Bind> {
     /// This process listens on `address`.
     ///
+    /// With port zero the system picks the port once for a connected broker, and every later
+    /// opening asks for the same one; if another process has taken it, the opening fails.
+    ///
     /// # Examples
     ///
     /// A worker that listens on a local socket for the producers on its host:
