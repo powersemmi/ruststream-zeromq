@@ -195,6 +195,11 @@ const UNSUBSCRIBED: u8 = 2;
 #[derive(Debug)]
 pub(crate) struct Lifecycle {
     pub(crate) endpoint: Endpoint,
+    /// The port the system picked for an endpoint with port zero, set by the first bind of this
+    /// broker, a subscription's or a publisher's, and asked for by every later one. Publishers
+    /// kept from before a reopening, and peers in other processes, then find the endpoint where
+    /// they left it.
+    picked: OnceLock<Picked>,
     #[cfg(feature = "testing")]
     transport: Transport,
     /// The listener of the subscription bound here now; empty again once it has gone, so a later
@@ -232,6 +237,27 @@ pub(crate) struct Lifecycle {
     /// tasks here, whichever runtime asked: a handler on a thread of its own publishes from a
     /// runtime that stops before the broker does.
     runtime: Handle,
+}
+
+/// An endpoint with port zero as it reads once the system has picked the port.
+#[derive(Debug)]
+struct Picked {
+    port: u16,
+    /// The endpoint as configured, with that port.
+    address: String,
+}
+
+/// Why a bind at a port the system picked was refused: the number is in no configuration, so
+/// the error says where it came from.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the system picked port {port} when this broker first opened '{configured}', and every later \
+     opening asks for it: {source}"
+)]
+struct PickedPortRefused {
+    port: u16,
+    configured: String,
+    source: omq_tokio::Error,
 }
 
 /// The socket a subscription in this process bound on the endpoint.
@@ -285,6 +311,7 @@ impl Lifecycle {
         attaches.close();
         Self {
             endpoint,
+            picked: OnceLock::new(),
             #[cfg(feature = "testing")]
             transport: Transport::Sockets,
             listener: StdMutex::new(None),
@@ -318,6 +345,55 @@ impl Lifecycle {
         match &self.transport {
             Transport::Sockets => None,
             Transport::InProcess(bus) => Some(bus),
+        }
+    }
+
+    /// Where a socket of this broker listens: the endpoint as configured, and on port zero with
+    /// the port the system picked once it has.
+    fn listen_address(&self) -> &str {
+        self.picked
+            .get()
+            .map_or_else(|| self.endpoint.address(), |picked| &picked.address)
+    }
+
+    /// Whether the system has picked this broker's port.
+    #[cfg(feature = "testing")]
+    pub(crate) fn port_picked(&self) -> bool {
+        self.picked.get().is_some()
+    }
+
+    /// Keeps the port of the first bind of an endpoint with port zero. The host stays as the
+    /// service wrote it, so a wildcard or a name is bound as it was the first time.
+    fn remember(&self, resolved: &WireEndpoint) {
+        let Ok(WireEndpoint::Tcp { host, port: 0 }) = self.endpoint.address().parse() else {
+            return;
+        };
+        if let WireEndpoint::Tcp { port, .. } = *resolved {
+            let address = WireEndpoint::Tcp { host, port }.to_string();
+            let _ = self.picked.set(Picked { port, address });
+        }
+    }
+
+    /// Binds `socket` to [`listen_address`](Self::listen_address). Called under
+    /// [`attaching`](Self::attaching).
+    async fn bind(&self, socket: &Socket) -> Result<WireEndpoint, ZmqError> {
+        let address = self.listen_address();
+        match socket.bind(address).await {
+            Ok(resolved) => {
+                self.remember(&resolved);
+                Ok(resolved)
+            }
+            Err(err) => Err(ZmqError::Endpoint {
+                endpoint: address.to_owned(),
+                source: match self.picked.get() {
+                    Some(picked) => box_err(PickedPortRefused {
+                        port: picked.port,
+                        configured: self.endpoint.address().to_owned(),
+                        source: err,
+                    }),
+                    None => box_err(err),
+                },
+            }),
         }
     }
 
@@ -560,14 +636,7 @@ impl Lifecycle {
         match self.endpoint.side() {
             Side::Bind => self
                 .hold_listener(subscription, release, async || {
-                    socket
-                        .bind(self.endpoint.address())
-                        .await
-                        .map(|resolved| resolved.to_string())
-                        .map_err(|e| ZmqError::Endpoint {
-                            endpoint: self.endpoint.address().to_owned(),
-                            source: box_err(e),
-                        })
+                    self.bind(socket).await.map(|resolved| resolved.to_string())
                 })
                 .await
                 .map(Held::endpoint),
@@ -606,7 +675,14 @@ impl Lifecycle {
                 .hold_listener(
                     subscription,
                     async || {},
-                    async || Ok(self.endpoint.address().to_owned()),
+                    async || {
+                        // No port is picked in process, and that one has been is still kept: a
+                        // request then waits for the responder as it does over sockets.
+                        if let Ok(resolved) = self.endpoint.address().parse() {
+                            self.remember(&resolved);
+                        }
+                        Ok(self.endpoint.address().to_owned())
+                    },
                 )
                 .await
                 .map(Held::endpoint),
@@ -694,7 +770,7 @@ impl Lifecycle {
         match self.endpoint.side() {
             Side::Connect => SendTarget::Dial(self.endpoint.address()),
             Side::Bind => self.listener().map_or_else(
-                || SendTarget::Listen(self.endpoint.address()),
+                || SendTarget::Listen(self.listen_address()),
                 SendTarget::Local,
             ),
         }
@@ -781,16 +857,11 @@ impl Lifecycle {
         deadline: Instant,
     ) -> Result<Attachment, ZmqError> {
         Ok(match &target {
-            SendTarget::Listen(address) => {
+            SendTarget::Listen(_) => {
                 self.endpoint_free().await?;
                 Attachment {
                     local: None,
-                    listening: Some(
-                        socket
-                            .bind(*address)
-                            .await
-                            .map_err(|e| dial::refused(address, e))?,
-                    ),
+                    listening: Some(self.bind(socket).await?),
                 }
             }
             SendTarget::Dial(address) => {
@@ -1726,6 +1797,32 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+    use crate::ZmqEndpoint;
+
+    /// A publisher that listens before any subscription has opened gets the broker's port, and
+    /// the subscription that takes the endpoint over binds it. No peer can learn that port, so
+    /// the attachment is what shows it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_subscription_takes_the_port_a_publisher_picked() {
+        let endpoint = ZmqEndpoint::bind("tcp://127.0.0.1:0").into_inner();
+        let lifecycle = Arc::new(Lifecycle::new(endpoint));
+        let publisher = lifecycle.socket(SocketType::Push, DEFAULT_READ_AHEAD);
+        let picked = lifecycle
+            .attach_sender(&publisher, Instant::now() + PEER_WINDOW)
+            .await
+            .expect("listens")
+            .listening
+            .expect("nothing else holds the endpoint");
+        publisher.unbind(&picked).await.expect("gives it up");
+        wait_free(&picked).await;
+
+        let subscriber = lifecycle.socket(SocketType::Pull, DEFAULT_READ_AHEAD);
+        let _held = lifecycle
+            .attach_receiver(&subscriber, "jobs", async || {})
+            .await
+            .expect("binds");
+        assert_eq!(lifecycle.bound_address(), Some(picked.to_string()));
+    }
 
     /// A PUSH socket that binds and has no peer holds a message back for the window, then hands
     /// it back whole with the reason.
